@@ -20,9 +20,9 @@ if [ "$VERSION" != "$OPS_VERSION" ]; then
     exit 1
 fi
 
-cmp install-latest.sh .agents/skills/masque-ops/scripts/install-latest.sh
-cmp install-probe.sh .agents/skills/masque-ops/scripts/install-probe.sh
-cmp deploy/config/fleet.example.toml \
+cmp -s install-latest.sh .agents/skills/masque-ops/scripts/install-latest.sh
+cmp -s install-probe.sh .agents/skills/masque-ops/scripts/install-probe.sh
+cmp -s deploy/config/fleet.example.toml \
     .agents/skills/masque-ops/assets/fleet.example.toml
 
 OUTPUT_DIR="${OUTPUT_DIR:-dist}"
@@ -40,7 +40,7 @@ install -d \
     "$SKILL_DESTINATION/agents" \
     "$SKILL_DESTINATION/assets" \
     "$SKILL_DESTINATION/references" \
-    "$SKILL_DESTINATION/scripts"
+    "$SKILL_DESTINATION/scripts/masque_ops"
 install -m 0644 "$SKILL_SOURCE/SKILL.md" "$SKILL_DESTINATION/SKILL.md"
 install -m 0644 "$SKILL_SOURCE/VERSION" "$SKILL_DESTINATION/VERSION"
 install -m 0644 "$SKILL_SOURCE/agents/openai.yaml" \
@@ -53,6 +53,10 @@ install -m 0644 "$SKILL_SOURCE/references/runbooks.md" \
     "$SKILL_DESTINATION/references/runbooks.md"
 install -m 0755 "$SKILL_SOURCE/scripts/masque-ops.py" \
     "$SKILL_DESTINATION/scripts/masque-ops.py"
+for module in "$SKILL_SOURCE/scripts/masque_ops"/*.py; do
+    install -m 0644 "$module" \
+        "$SKILL_DESTINATION/scripts/masque_ops/$(basename "$module")"
+done
 install -m 0755 "$SKILL_SOURCE/scripts/install-latest.sh" \
     "$SKILL_DESTINATION/scripts/install-latest.sh"
 install -m 0755 "$SKILL_SOURCE/scripts/install-probe.sh" \

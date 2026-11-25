@@ -35,6 +35,7 @@ impl std::error::Error for Error {}
 /// Decode a variable-length integer from `buf`.
 ///
 /// Returns `(value, bytes_consumed)` on success.
+#[inline]
 pub fn decode(buf: &[u8]) -> Result<(u64, usize), Error> {
     if buf.is_empty() {
         return Err(Error::BufferTooShort);
@@ -74,6 +75,7 @@ pub fn decode(buf: &[u8]) -> Result<(u64, usize), Error> {
 }
 
 /// Return the number of bytes needed to encode `value`.
+#[inline]
 pub fn encoded_len(value: u64) -> Result<usize, Error> {
     if value <= 63 {
         Ok(1)
@@ -92,6 +94,7 @@ pub fn encoded_len(value: u64) -> Result<usize, Error> {
 ///
 /// Returns the number of bytes written.
 /// `buf` must be large enough (use [`encoded_len`] to check).
+#[inline]
 pub fn encode(value: u64, buf: &mut [u8]) -> Result<usize, Error> {
     let len = encoded_len(value)?;
     if buf.len() < len {
@@ -132,12 +135,18 @@ pub fn encode(value: u64, buf: &mut [u8]) -> Result<usize, Error> {
 }
 
 /// Encode `value` and append the bytes to `vec`.
+#[inline]
 pub fn encode_to_vec(value: u64, vec: &mut Vec<u8>) -> Result<usize, Error> {
+    encode_to_buf(value, vec)
+}
+
+#[inline]
+pub fn encode_to_buf(value: u64, output: &mut impl bytes::BufMut) -> Result<usize, Error> {
     // Encode into a stack buffer and append, rather than `resize`-ing the vec
     // first: that zero-fills the tail only for `encode` to overwrite it.
     let mut scratch = [0u8; 8];
     let len = encode(value, &mut scratch)?;
-    vec.extend_from_slice(&scratch[..len]);
+    output.put_slice(&scratch[..len]);
     Ok(len)
 }
 

@@ -14,27 +14,7 @@ use super::ConnectionContext;
 use super::support::send_error;
 use crate::admission::SourceAdmission;
 use crate::auth::{AuthPrecheck, BasicCredential};
-use crate::client_identity::{ClientIdentity, SharedRoster};
 use crate::metrics::ShardMetrics;
-
-/// Resolve a certificate against one stable roster generation.
-///
-/// A SIGHUP can replace the roster between any two reads. Retrying when its
-/// generation changes prevents a connection from retaining an identity from
-/// the old roster while recording the new generation as already enforced.
-pub(super) fn identify_current_client(
-    roster: &SharedRoster,
-    cert_der: &[u8],
-) -> Option<(Arc<ClientIdentity>, u64)> {
-    loop {
-        let before = roster.generation();
-        let identity = roster.load().identify(cert_der);
-        let after = roster.generation();
-        if before == after {
-            return identity.ok().map(|identity| (identity, after));
-        }
-    }
-}
 
 pub(super) enum Authorization {
     Granted,

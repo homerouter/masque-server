@@ -12,10 +12,43 @@ use crate::client_identity::ClientIdentity;
 use crate::fxhash::FxHashMap;
 use crate::fxhash::FxHashSet;
 use crate::metrics::ShardMetrics;
+
+/// Unique connection ID length.
+pub(crate) const CONN_ID_LEN: usize = 16;
+pub(crate) type ServerConnectionId = [u8; CONN_ID_LEN];
 use crate::tunnel::ip::IpTunnel;
 use crate::tunnel::resolver::TargetResolver;
 use crate::tunnel::tcp::{PendingTcpTunnel, TcpTunnel};
 use crate::tunnel::udp::{EarlyUdpBudget, EarlyUdpDatagrams, PendingUdpTunnel, UdpTunnel};
+
+/// Registry keys held by a live connection. Its first CID stays reserved for
+/// Initial deduplication after retirement; spare CIDs are released immediately.
+pub(crate) struct PublishedCids {
+    pub(crate) initial: ServerConnectionId,
+    spares: Vec<ServerConnectionId>,
+}
+
+impl PublishedCids {
+    pub(crate) fn new(initial: ServerConnectionId) -> Self {
+        Self {
+            initial,
+            spares: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_spare(&mut self, id: ServerConnectionId) {
+        debug_assert!(!self.all().any(|published| *published == id));
+        self.spares.push(id);
+    }
+
+    pub(crate) fn remove_spare(&mut self, id: &[u8]) {
+        self.spares.retain(|published| published != id);
+    }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = &ServerConnectionId> {
+        std::iter::once(&self.initial).chain(&self.spares)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EarlyUdpDatagramResult {
@@ -195,6 +228,8 @@ pub struct ClientConnection {
     pub(crate) received_capsule_bytes: usize,
     pub(crate) resolver: TargetResolver,
     pub quic: ServerQuic,
+    /// The peer may have stopped streams since their last cleanup pass.
+    pub(crate) peer_packets_received: bool,
     pub h3: Option<quiche::h3::Connection>,
     pub(crate) pending_error_responses: PendingErrorResponses,
     /// Request streams whose initial HTTP/3 HEADERS have been dispatched.
@@ -225,7 +260,7 @@ pub struct ClientConnection {
     /// One constant-time memory budget shared by every early CONNECT-UDP
     /// queue on this connection. Queue ownership carries the reservation
     /// through authentication and target setup.
-    early_udp_budget: EarlyUdpBudget,
+    pub(crate) early_udp_budget: EarlyUdpBudget,
     /// Dense index for this connection, used as the `conn_id` in
     /// `TunnelOwner` and to address the connection from background tasks.
     pub index: u64,
@@ -244,13 +279,7 @@ pub struct ClientConnection {
     /// Tracks the currently validated peer in the process-wide source budget
     /// and releases it on drop.
     source_admission: SourceAdmission,
-    /// Server-issued wire connection IDs that currently route to this
-    /// connection. The initial entry is also the shard's stable internal map
-    /// key; later IDs let a peer move paths without reusing a linkable CID.
-    server_connection_ids: Vec<quiche::ConnectionId<'static>>,
-    /// The stable map key cannot be removed when the peer retires its wire CID,
-    /// so remember whether it is still valid for packet demultiplexing.
-    primary_connection_id_active: bool,
+    pub(crate) published_cids: PublishedCids,
     metrics: Arc<ShardMetrics>,
     published_tunnels: [usize; 3],
 }
@@ -261,7 +290,7 @@ impl ClientConnection {
         index: u64,
         metrics: Arc<ShardMetrics>,
         source_admission: SourceAdmission,
-        initial_connection_id: quiche::ConnectionId<'static>,
+        initial_connection_id: ServerConnectionId,
         resolver: TargetResolver,
     ) -> Self {
         metrics.connection_opened();
@@ -269,6 +298,7 @@ impl ClientConnection {
             resolver,
             capsule_streams: FxHashMap::default(),
             capsule_readable: FxHashSet::default(),
+            peer_packets_received: false,
             capsule_read_resumes: FxHashSet::default(),
             capsule_writable: FxHashSet::default(),
             finished_capsules: Vec::new(),
@@ -295,8 +325,7 @@ impl ClientConnection {
             deferred_send: DeferredSend::default(),
             scheduled_deadline: None,
             source_admission,
-            server_connection_ids: vec![initial_connection_id],
-            primary_connection_id_active: true,
+            published_cids: PublishedCids::new(initial_connection_id),
             metrics,
             published_tunnels: [0; 3],
         }
@@ -306,40 +335,10 @@ impl ClientConnection {
         self.source_admission.source()
     }
 
-    pub(crate) fn early_udp_budget(&self) -> EarlyUdpBudget {
-        self.early_udp_budget.clone()
-    }
-
     /// Transfer this connection's source budget after QUIC validates a new
     /// peer path. A failed transfer leaves the old admission in place.
     pub(crate) fn rebind_source_ip(&mut self, source: std::net::IpAddr) -> bool {
         self.source_admission.try_rebind(source)
-    }
-
-    pub(crate) fn publish_connection_id(&mut self, id: quiche::ConnectionId<'static>) {
-        debug_assert!(!self.server_connection_ids.contains(&id));
-        self.server_connection_ids.push(id);
-    }
-
-    pub(crate) fn retire_connection_id(&mut self, id: &quiche::ConnectionId<'_>) {
-        if self.primary_connection_id_active
-            && self
-                .server_connection_ids
-                .first()
-                .is_some_and(|primary| primary.as_ref() == id.as_ref())
-        {
-            self.primary_connection_id_active = false;
-        }
-        self.server_connection_ids
-            .retain(|published| published.as_ref() != id.as_ref());
-    }
-
-    pub(crate) fn connection_ids(&self) -> &[quiche::ConnectionId<'static>] {
-        &self.server_connection_ids
-    }
-
-    pub(crate) fn primary_connection_id_active(&self) -> bool {
-        self.primary_connection_id_active
     }
 
     /// Buffer a context-zero DATAGRAM for a CONNECT-UDP stream that exists but

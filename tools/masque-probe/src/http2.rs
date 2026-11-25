@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::{Buf as _, Bytes};
 use h2::client::SendRequest;
 use http::{Method, Request};
-use masque::capsule::CapsuleFrame;
-use masque::capsule::decoder::{CapsuleDecoder, DecodeError};
+use masque_wire::capsule::CapsuleFrame;
+use masque_wire::capsule::decoder::{CapsuleDecoder, DecodeError};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -411,7 +411,7 @@ impl Connection {
         let mut response_body = response.into_body();
         let request = udp_probe_payload(dns);
         let mut capsule = Vec::with_capacity(request.len() + 16);
-        masque::capsule::encoder::encode_datagram_context_zero(&request, &mut capsule);
+        masque_wire::capsule::encoder::encode_datagram_context_zero(&request, &mut capsule);
         tokio::time::timeout(
             self.timeout,
             send_data_all(&mut request_body, Bytes::from(capsule), false),
@@ -471,7 +471,10 @@ impl Connection {
         };
         let exchange = crate::ip_payload::IpExchange::new(&addresses, target, dns)?;
         let mut capsule = Vec::new();
-        masque::capsule::encoder::encode_datagram_context_zero(&exchange.packet(), &mut capsule);
+        masque_wire::capsule::encoder::encode_datagram_context_zero(
+            &exchange.packet(),
+            &mut capsule,
+        );
         let result = tokio::time::timeout(self.timeout, async {
             send_data_all(&mut request_body, Bytes::from(capsule), false).await?;
             let packet = recv_datagram_payload(&mut body, &mut decoder, self.timeout).await?;
@@ -608,7 +611,7 @@ async fn recv_datagram_payload(
             let CapsuleFrame::Datagram(value) = frame else {
                 continue;
             };
-            let (context, length) = masque::varint::decode(&value).map_err(|_| {
+            let (context, length) = masque_wire::varint::decode(&value).map_err(|_| {
                 ProbeFailure::new("CAPSULE_ERROR", "DATAGRAM capsule has no Context ID")
             })?;
             if context == 0 {
@@ -622,7 +625,7 @@ async fn recv_assigned_addresses(
     stream: &mut h2::RecvStream,
     decoder: &mut CapsuleDecoder,
     timeout: Duration,
-) -> Result<Vec<masque::capsule::AssignedAddress>, ProbeFailure> {
+) -> Result<Vec<masque_wire::capsule::AssignedAddress>, ProbeFailure> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let chunk = tokio::time::timeout_at(deadline, stream.data())

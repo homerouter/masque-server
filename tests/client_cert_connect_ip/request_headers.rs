@@ -2,7 +2,7 @@ use super::*;
 
 const CREDENTIALS: &str = "Basic dGVzdDp0ZXN0LXBhc3N3b3Jk";
 
-fn fixture(auth: bool) -> (TempDir, Client, std::net::TcpListener) {
+fn fixture(auth: bool) -> (TestEnv, Client, std::net::TcpListener) {
     let dir = TempDir::new("request-header-ownership");
     let key = p256_key();
     let (cert, key) = write_pem(dir.path(), "server", &key, &self_signed(&key, None));
@@ -22,15 +22,22 @@ fn fixture(auth: bool) -> (TempDir, Client, std::net::TcpListener) {
     config.udp_proxy.enabled = true;
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
-    let mut client = Client::connect_anonymous(peer).unwrap();
+    let server = spawn_server(config);
+    let mut client = Client::connect_anonymous(server.addr()).unwrap();
     client
         .socket
         .set_read_timeout(Some(Duration::from_millis(5)))
         .unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();
-    (dir, client, target)
+    (
+        TestEnv {
+            _server: server,
+            _dir: dir,
+        },
+        client,
+        target,
+    )
 }
 
 fn tcp_headers(target: &std::net::TcpListener, credentials: bool) -> Vec<quiche::h3::Header> {

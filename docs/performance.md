@@ -456,13 +456,14 @@ for CUBIC and 147–311 ms for BBR2). The TCP rate was an outcome of each
 run, so the comparison measures the trade-off under an unrestricted
 download and does not isolate latency at equal TCP throughput.
 
-For local HTTP/3 TLS verification checks, set `MASQUE_BENCH_VERIFY_TLS=1`.
-The generated loopback certificate is then trusted and its `server` hostname
-is verified. When using the HTTP/3 client directly against a remote endpoint,
-set `MASQUE_BENCH_CA_CERT` to a trusted CA PEM file and `MASQUE_SERVER_NAME`
-to the expected certificate name. Without the CA setting the E2E client does
-not verify the server certificate; do not use credentials you care about on
-that path. This option currently applies to HTTP/3 only.
+Both HTTP/2 and HTTP/3 accept `MASQUE_BENCH_VERIFY_TLS=1`. The local
+benchmark script then trusts its generated certificate and verifies the
+`server` hostname. When using `masque-e2e` directly, set
+`MASQUE_SERVER_NAME` to the expected certificate name. Use the flag with
+the default trust store, or set `MASQUE_BENCH_CA_CERT` to a trusted CA PEM
+file to enable verification with that CA. With neither enabled, the client
+uses its local benchmark default of disabled verification. The flag accepts
+only `0` and `1`.
 
 `MASQUE_BENCH_CC=cubic|reno|bbr2` selects the server's QUIC congestion
 controller for a benchmark; the default is `cubic`. Alternate controllers over
@@ -681,16 +682,22 @@ identifies an interrupted or failed matrix.
 
 UDP RTT percentiles are sequential 64-byte probes before throughput load;
 they do not describe tail latency under saturation. Load setup percentiles are
-connection setup measurements. TCP samples retain their sample indices so a
+connection setup measurements. The HTTP/3 load client stops each setup timer
+on the final successful CONNECT response. All workers finish setup before
+saturation warm-up begins, then start the measured load together. With one
+or eight connections per run, the per-run setup p95 and p99 both select the
+slowest connection. TCP samples retain their sample indices so a
 cold first CONNECT is not pooled with later warm requests.
 
 HTTP/3 also records completed echo-request RTT while the throughput engine is
 running, in `UDP_LOAD_LATENCY_RESULT` and the `load_rtt_*` fields of
 `LOAD_RESULT`. This is application echo RTT, including client and server
 queueing, encryption, and scheduling, rather than QUIC's path RTT estimate.
-These use a fixed-memory histogram, with sixteen buckets per
+These use a fixed-memory histogram, with 128 buckets per
 power of two and quantiles reported as `*_us_upper` bucket upper bounds.
-Buckets above 16 microseconds are at most 6.25% wide. Multi-connection results
+Buckets above 128 microseconds are at most 0.78125% wide. Around 2 ms the
+width is 8 to 16 µs. Each histogram uses 58 KiB of counters in the benchmark client.
+Multi-connection results
 merge packet counts, not per-connection percentiles. Expired requests have no
 completed RTT and remain visible in the separate response-shortfall figures.
 The client also bounds completed-entry bookkeeping when an older request is
@@ -722,6 +729,72 @@ the default tolerance is 10%, with a one-percentage-point response-shortfall
 tolerance. Shared CI runners should validate the harness rather than enforce
 throughput thresholds. This local matrix does not substitute for external-path
 GSO qualification or a controlled RTT/loss/MTU test.
+
+Use `--comparison paired` to compare the runs within each round when both
+builds follow a changing machine load. The paired gate uses an exact
+one-sided 95% sign-test bound on the median paired change for each metric.
+It passes a comparison when the upper bound on degradation stays within the
+configured tolerance. A bound that crosses the tolerance is inconclusive.
+The direct controls, comparable workload checks, and response-shortfall
+threshold still apply. The report includes the paired sample count, median,
+and bounds alongside the independent medians. Positive paired values indicate
+degradation. Choose the number of pairs before collecting data. At the minimum
+of five pairs the upper bound is the worst pair. With a reference binary or
+controller, paired mode defaults to 16 pairs. For a full local gate, use
+`--comparison paired --duration 3 --fail-on-regression`. This
+balances the two run orders and makes the fifth-worst pair the upper bound at
+the same confidence level. For a higher-precision qualification on a small
+Linux machine, choose `--rounds 32` before starting. Keep every round,
+including outliers. For an A/A
+control, pass the same binary to `--server` and `--reference-server`.
+Use `--case load-one` for an independent check of a single workload.
+Each report lists the cases it actually ran.
+
+For UDP bulk metrics the gate subtracts the reference response shortfall from
+the candidate shortfall within each round, in percentage points. The paired
+median is reported as `shortfall_increase_pp` and the one-sided bounds as
+`paired_shortfall_bounds_pp`. A lower bound above the shortfall tolerance
+establishes a regression. An upper bound above tolerance prevents qualification.
+Loaded RTT uses the shortfall for its payload size. Normalized CPU requires
+every contributing UDP workload to qualify and reports the largest median,
+lower bound, and upper bound across those workloads. Missing shortfall
+samples make the dependent comparisons inconclusive.
+
+Paired mode uses 1,024 idle probes per path and nine independent setup bursts
+per load run. Each burst starts its own server with the same authentication
+preflight and connection count. The first burst goes on to run the bulk load.
+The other eight stop after CONNECT. The gate uses one median of the nine
+burst percentiles per side per round. The JSON retains the original load
+record and each additional burst under `additional_setup_cohorts`. Only
+the bulk server contributes to normalized CPU and RSS. Use `--rtt-samples`
+and `--setup-cohorts` to override the sampling budget. Paired TCP downloads
+use 512 MiB per sample so short direct transfers cover more scheduling
+intervals. The earlier short measurement is available with
+`--rounds 5 --rtt-samples 100 --setup-cohorts 1 --tcp-bytes 67108864`.
+
+On Linux, `--cpu-sets SERVER CLIENT TARGET` pins the three benchmark roles
+to disjoint CPU sets for the whole matrix, including direct controls and
+setup-only bursts. Each argument is a comma-separated list of CPU numbers
+permitted by the current cpuset. For example, `--cpu-sets 0,1 2 3` gives
+the server two CPUs and the client and target one each. Choose distinct
+physical cores (check `lscpu -e=CPU,CORE,SOCKET`) and keep the placement in
+the report. CPU placement is opt-in. The limited client CPU budget can cap
+saturated throughput, so report shared-CPU throughput separately.
+
+Paired direct controls and completed-work shares must be within tolerance
+in a strict majority of matched pairs. For the idle loopback direct RTT
+control, drift must exceed both 25 µs and the relative tolerance in the same
+pair. The absolute allowance applies only to this direct control. A missing
+required control makes the associated comparison inconclusive.
+
+By default
+`scripts/performance-baseline.py` also enables symmetric 4 MiB QUIC socket
+buffers when every selected `masque-server` binary supports
+`udp_recv_buffer_size` (override with `--udp-buffer-bytes`, or `0` to keep OS
+defaults). Multi-connection HTTP/3 load stratifies the first initial-DCID byte
+across workers (`MASQUE_LOAD_RANDOM_DCID=1` restores unstratified random
+placement) so small connection counts place equal load on each `SO_REUSEPORT`
+shard.
 
 Network benchmark runs select temporary loopback ports by default. For a
 controlled environment, `MASQUE_BENCH_SERVER_PORT`, `MASQUE_BENCH_ECHO_PORT`,

@@ -106,12 +106,9 @@ impl Shard {
         if self.auth.is_none() {
             return;
         }
-        let Some(conn_id) = self.conn_by_index.get(&conn_idx).cloned() else {
-            return;
-        };
         let Some(source_ip) = self
             .connections
-            .get(&conn_id)
+            .get(&conn_idx)
             .map(|client| client.source_ip())
         else {
             return;
@@ -121,7 +118,7 @@ impl Shard {
             let stream_id = request.stream_id;
             let Some(cancelled) = self
                 .connections
-                .get(&conn_id)
+                .get(&conn_idx)
                 .and_then(|client| client.awaiting_auth.get(&stream_id))
                 .map(AwaitingAuth::cancellation_flag)
             else {
@@ -134,7 +131,7 @@ impl Shard {
                 None => {
                     self.metrics.record_auth_overloaded();
                     warn!(stream_id, %source_ip, "source credential verification limit reached");
-                    if let Some(client) = self.connections.get_mut(&conn_id) {
+                    if let Some(client) = self.connections.get_mut(&conn_idx) {
                         client.awaiting_auth.remove(&stream_id);
                         if let Some(h3) = &mut client.h3 {
                             Self::send_auth_rejection(
@@ -153,7 +150,7 @@ impl Shard {
                 Err(_) => {
                     self.metrics.record_auth_overloaded();
                     warn!(stream_id, "credential verification queue is full");
-                    if let Some(client) = self.connections.get_mut(&conn_id) {
+                    if let Some(client) = self.connections.get_mut(&conn_idx) {
                         client.awaiting_auth.remove(&stream_id);
                         if let Some(h3) = &mut client.h3 {
                             Self::send_auth_rejection(
@@ -202,7 +199,7 @@ impl Shard {
 
             if let Some(waiting) = self
                 .connections
-                .get_mut(&conn_id)
+                .get_mut(&conn_idx)
                 .and_then(|client| client.awaiting_auth.get_mut(&stream_id))
             {
                 waiting.set_task(task.abort_handle());
@@ -221,11 +218,7 @@ impl Shard {
             request,
             authorized,
         } = outcome;
-
-        let Some(conn_id) = self.conn_by_index.get(&connection_index).cloned() else {
-            return;
-        };
-        if !self.connections.contains_key(&conn_id) {
+        if !self.connections.contains_key(&connection_index) {
             return;
         }
         self.dirty.mark(connection_index);
@@ -235,7 +228,7 @@ impl Shard {
         {
             let client = self
                 .connections
-                .get_mut(&conn_id)
+                .get_mut(&connection_index)
                 .expect("connection checked above");
             if client.quic.local_error().is_some() || client.expire_first_auth() {
                 return;
@@ -269,6 +262,7 @@ impl Shard {
             // and observes the FIN retained by QUIC. A reset, unlike FIN,
             // removes awaiting_auth above and never reaches this point.
             let request_context = RequestContext {
+                shared: &self.shared,
                 metrics: &self.metrics,
                 config: &self.config,
                 auth: self.auth.as_deref(),

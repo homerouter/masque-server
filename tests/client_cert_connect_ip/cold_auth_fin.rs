@@ -5,7 +5,7 @@ use masque::capsule::{RequestedAddress, encoder};
 
 const CREDENTIALS: &str = "Basic dGVzdDp0ZXN0LXBhc3N3b3Jk";
 
-fn fixture(native_datagrams: bool) -> (TempDir, Client, UdpSocket) {
+fn fixture(native_datagrams: bool) -> (TestEnv, Client, UdpSocket) {
     fixture_with_windows(native_datagrams, 1, 64, 1_048_576)
 }
 
@@ -14,7 +14,7 @@ fn fixture_with_windows(
     max_tunnels: usize,
     stream_window: u64,
     connection_window: u64,
-) -> (TempDir, Client, UdpSocket) {
+) -> (TestEnv, Client, UdpSocket) {
     let dir = TempDir::new("cold-auth-fin");
     let key = p256_key();
     let (cert, key_path) = write_pem(
@@ -41,7 +41,8 @@ fn fixture_with_windows(
     config.ip_proxy.ipv6_pool = "fd00:abcd::/126".into();
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let target = UdpSocket::bind(ephemeral_addr()).unwrap();
     target
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -63,7 +64,14 @@ fn fixture_with_windows(
         .unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();
-    (dir, client, target)
+    (
+        TestEnv {
+            _server: server,
+            _dir: dir,
+        },
+        client,
+        target,
+    )
 }
 
 fn path(protocol: &str, target: &UdpSocket) -> String {
@@ -554,4 +562,134 @@ fn pending_ip_body_fin_after_empty_frames_drains_complete_control_replies() {
         }
         assert!(client.quic.peer_error().is_none());
     }
+}
+
+#[test]
+fn stop_sending_during_cold_auth_cancels_tcp_without_dialing() {
+    use std::io::ErrorKind;
+
+    let dir = TempDir::new("cold-auth-stop-sending");
+    let key = p256_key();
+    let (cert, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = ServerConfig::default();
+    config.tls.cert_path = cert;
+    config.tls.key_path = key_path;
+    config.listeners[0].listen_addr = ephemeral_addr();
+    config.listeners[0].shards = 1;
+    config.listeners[0].auth.username = "test".into();
+    config.listeners[0].auth.password_hash = "$argon2id$v=19$m=19456,t=2,p=1$1xNVXhqKU7jJ6cqTBJKphQ$GXXAINVTW1qhloFtN1IR8lSr7pI7QEY79fq4K6d8scQ".into();
+    config.server.max_tunnels_per_connection = 1;
+    config.ip_proxy.enabled = false;
+    config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
+    config.tcp_proxy.deny_targets.clear();
+    let server = spawn_server(config);
+
+    let tcp_listener = std::net::TcpListener::bind(ephemeral_addr()).unwrap();
+    tcp_listener.set_nonblocking(true).unwrap();
+    let target_addr = tcp_listener.local_addr().unwrap();
+
+    let mut client = Client::connect_with_windows(
+        server.addr(),
+        None,
+        None,
+        false,
+        "127.0.0.1".parse().unwrap(),
+        true,
+        64 * 1024,
+        1_048_576,
+    )
+    .unwrap();
+    client
+        .socket
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .unwrap();
+    client.handshake(Duration::from_secs(5)).unwrap();
+    client.init_h3().unwrap();
+
+    let headers = vec![
+        quiche::h3::Header::new(b":method", b"CONNECT"),
+        quiche::h3::Header::new(b":authority", target_addr.to_string().as_bytes()),
+        quiche::h3::Header::new(b"proxy-authorization", CREDENTIALS.as_bytes()),
+    ];
+    let stream = client
+        .h3
+        .as_mut()
+        .unwrap()
+        .send_request(&mut client.quic, &headers, false)
+        .unwrap();
+    client.flush().unwrap();
+
+    // Send STOP_SENDING right behind packet 1 while Argon2 is still running,
+    // then wait passively so no later client packet re-arms peer_packets_received.
+    client
+        .quic
+        .stream_shutdown(stream, quiche::Shutdown::Read, 0)
+        .unwrap();
+    client.flush().unwrap();
+
+    let mut stopped_code = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        client.drive().unwrap();
+        match client.h3.as_mut().unwrap().poll(&mut client.quic) {
+            Ok((id, quiche::h3::Event::Headers { .. })) if id == stream => {
+                panic!("STOP_SENDING during cold auth must not return response headers");
+            }
+            Ok(_) | Err(quiche::h3::Error::Done) => {}
+            Err(error) => panic!("unexpected HTTP/3 error: {error}"),
+        }
+        match tcp_listener.accept() {
+            Ok((_stream, peer)) => {
+                panic!("upstream TCP target must not be dialed after STOP_SENDING: {peer}");
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => panic!("unexpected TCP listener error: {error}"),
+        }
+        if let Err(quiche::Error::StreamStopped(code)) = client.quic.stream_capacity(stream) {
+            stopped_code = Some(code);
+            break;
+        }
+    }
+
+    let observe_until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < observe_until {
+        let _ = client.drive();
+        match tcp_listener.accept() {
+            Ok((_stream, peer)) => {
+                panic!("upstream TCP target must not be dialed after STOP_SENDING: {peer}");
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => panic!("unexpected TCP listener error: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        stopped_code,
+        Some(quiche::h3::WireErrorCode::RequestCancelled as u64)
+    );
+    assert!(client.quic.peer_error().is_none());
+
+    // Confirm the cancelled tunnel slot was released cleanly.
+    let follow_up = client
+        .h3
+        .as_mut()
+        .unwrap()
+        .send_request(&mut client.quic, &headers, false)
+        .unwrap();
+    client.flush().unwrap();
+    assert_eq!(
+        client
+            .response_status(follow_up, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let (_accepted, _) = tcp_listener
+        .accept()
+        .expect("follow-up TCP CONNECT should dial target");
 }

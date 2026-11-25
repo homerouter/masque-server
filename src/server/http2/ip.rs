@@ -4,16 +4,15 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use h2::Reason;
 use h2::server::SendResponse;
 use http::{Response, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tracing::{debug, info, warn};
 
-use super::super::{
-    Http2TunRoute, Shared, allocate_pool_addresses, claim_static_addresses,
-    encode_ip_setup_capsules,
+use super::super::tun_dispatch::{
+    IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses, validate_client_ip_packet,
 };
 use super::ConnectionContext;
 use super::request::CAPSULE_PROTOCOL;
@@ -21,8 +20,8 @@ use super::support::{Activity, TunnelMetricsGuard, send_data, send_error, wait_u
 use crate::capsule::ip::{AddressRequests, IpCapsules, MAX_ADDRESS_REQUEST_IDS};
 use crate::capsule::{CapsuleFrame, encoder};
 use crate::client_identity::ClientIdentity;
-use crate::ip_packet;
-use crate::routing::TunnelOwner;
+use crate::metrics::TunnelProtocol;
+use crate::routing::{Http2TunRoute, RouteTarget, TunnelOwner};
 use crate::tun::TunSendBatch;
 use crate::varint;
 
@@ -63,7 +62,7 @@ impl IpCapsuleMode {
         }
     }
 
-    fn encode_packet(self, packet: &[u8], output: &mut Vec<u8>) {
+    fn encode_packet(self, packet: &[u8], output: &mut impl bytes::BufMut) {
         match self {
             Self::Standard => encoder::encode_datagram_context_zero(packet, output),
             Self::ContextFree => encoder::encode_datagram(packet, output),
@@ -83,30 +82,28 @@ pub(super) async fn serve(
     _tunnel_slot: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let stream_id = u64::from(stream_id);
-    let pinned = authenticated_identity
-        .as_deref()
-        .filter(|identity| identity.has_static_addresses());
-    let addresses = match pinned {
-        Some(identity) => match claim_static_addresses(&context.shared, identity) {
-            Ok(addresses) => addresses,
-            Err(error) => {
+    let (addresses, pinned) =
+        match lease_ip_addresses(&context.shared, authenticated_identity.as_deref()) {
+            Ok(leased) => leased,
+            Err(IpLeaseError::PinnedConflict(error)) => {
+                let name = authenticated_identity
+                    .as_deref()
+                    .map_or("<unknown>", |identity| identity.name.as_str());
                 warn!(
                     stream_id,
-                    client = %identity.name,
+                    client = %name,
                     %error,
                     "cannot attach HTTP/2 IP tunnel to fixed addresses"
                 );
                 send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
                 return Ok(());
             }
-        },
-        None => allocate_pool_addresses(&context.shared),
-    };
-    if addresses.is_empty() {
-        warn!(stream_id, "address pool exhausted for HTTP/2 IP tunnel");
-        send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
-        return Ok(());
-    }
+            Err(IpLeaseError::PoolExhausted) => {
+                warn!(stream_id, "address pool exhausted for HTTP/2 IP tunnel");
+                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
+                return Ok(());
+            }
+        };
 
     let owner = TunnelOwner {
         conn_id: connection_index,
@@ -123,18 +120,13 @@ pub(super) async fn serve(
     let return_queue_capacity = (context.config.http2.max_send_buffer_size / max_ip_packet.max(1))
         .clamp(1, MAX_TUN_QUEUE_PACKETS);
     let (return_sender, mut return_packets) = mpsc::channel(return_queue_capacity);
-    context
-        .shared
-        .http2_tun_routes
-        .write()
-        .expect("HTTP/2 TUN routes poisoned")
-        .insert(
-            owner,
-            Http2TunRoute {
-                sender: return_sender,
-                metrics: Arc::clone(&context.metrics),
-            },
-        );
+    let route = RouteTarget::Http2 {
+        owner,
+        route: Arc::new(Http2TunRoute {
+            sender: return_sender,
+            metrics: Arc::clone(&context.metrics),
+        }),
+    };
     {
         let mut routes = context
             .shared
@@ -142,11 +134,11 @@ pub(super) async fn serve(
             .write()
             .expect("routing table poisoned");
         for address in &addresses {
-            routes.insert(*address, owner);
+            routes.insert_target(*address, route.clone());
             info!(
                 stream_id,
                 addr = %address,
-                pinned = pinned.is_some(),
+                pinned,
                 transport = "http2",
                 "assigned address to IP tunnel"
             );
@@ -167,7 +159,7 @@ pub(super) async fn serve(
     // Initial control DATA is flow controlled too. A peer with a zero (or
     // insufficient) window must not retain a lease and admission slot forever
     // before the relay's inactivity timer starts. Cancellation drops the lease.
-    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), 2);
+    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), TunnelProtocol::Ip);
     match tokio::time::timeout(
         Duration::from_secs(context.config.server.idle_timeout_secs),
         send_data(
@@ -209,7 +201,7 @@ pub(super) async fn serve(
     let (control_sender, mut control_receiver) = mpsc::channel(MAX_CONTROL_RESPONSES);
     let mut control_sender = Some(control_sender);
     let mut tun_send = TunSendBatch::new();
-    let mut response_capsules = Vec::with_capacity(RESPONSE_BATCH_SIZE);
+    let mut response_capsules = BytesMut::new();
 
     enum Completion {
         ClientClosed,
@@ -267,21 +259,13 @@ pub(super) async fn serve(
                     );
                     continue;
                 }
-                let header = match ip_packet::parse(packet) {
-                    Ok(header) => header,
-                    Err(error) => {
-                        debug!(stream_id, %error, "invalid IP header in HTTP/2 client packet");
-                        continue;
-                    }
-                };
-                if !addresses.contains(&header.src) {
-                    debug!(stream_id, source = %header.src, "spoofed HTTP/2 source address, dropping");
-                    continue;
-                }
-                if !context.shared.ip_policy.is_allowed(header.dst)
-                    || !ip_packet::has_safe_routing(packet)
-                {
-                    debug!(stream_id, "CONNECT-IP destination policy denied packet");
+                if !validate_client_ip_packet(
+                    packet,
+                    &addresses,
+                    &context.shared.ip_policy,
+                    stream_id,
+                    "http2",
+                ) {
                     continue;
                 }
 
@@ -316,7 +300,6 @@ pub(super) async fn serve(
                     packet.ok_or_else(|| anyhow::anyhow!("HTTP/2 TUN return path closed"))?
                 }
             };
-            response_capsules.clear();
             if packet.len() <= max_ip_packet {
                 capsule_mode.encode_packet(&packet, &mut response_capsules);
             }
@@ -336,7 +319,7 @@ pub(super) async fn serve(
                 continue;
             }
             activity.touch();
-            send_data(&mut send, Bytes::copy_from_slice(&response_capsules), false).await?;
+            send_data(&mut send, response_capsules.split().freeze(), false).await?;
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
@@ -364,18 +347,13 @@ pub(super) async fn serve(
 /// Synchronous cleanup makes task cancellation safe: aborting an H2 stream
 /// immediately removes its return route and releases every address lease.
 struct Http2IpLease {
-    shared: Arc<Shared>,
+    shared: Arc<super::super::Shared>,
     owner: TunnelOwner,
     addresses: Vec<IpAddr>,
 }
 
 impl Drop for Http2IpLease {
     fn drop(&mut self) {
-        self.shared
-            .http2_tun_routes
-            .write()
-            .expect("HTTP/2 TUN routes poisoned")
-            .remove(&self.owner);
         self.shared
             .routing_table
             .write()

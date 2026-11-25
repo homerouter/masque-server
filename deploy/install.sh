@@ -38,22 +38,9 @@ CLIENT_BLOCK_TMP=
 CLIENT_CONFIG_OUT=
 BASIC_CLIENT_CONFIG_OUT=
 BASIC_CLIENT_CONFIG_CREATED=0
-BINARY_INSTALL_TMP=
-PROBE_INSTALL_TMP=
-MAINTENANCE_INSTALL_TMP=
-BOOTSTRAP_INSTALL_TMP=
-UNIT_INSTALL_TMP=
-PROMETHEUS_RULES_INSTALL_TMP=
-GRAFANA_DASHBOARD_INSTALL_TMP=
+STAGE_MANIFEST=
 UPGRADE_BACKUP_DIR=
 ROLLBACK_PENDING=0
-HAD_BINARY=0
-HAD_PROBE=0
-HAD_MAINTENANCE=0
-HAD_BOOTSTRAP=0
-HAD_UNIT=0
-HAD_PROMETHEUS_RULES=0
-HAD_GRAFANA_DASHBOARD=0
 WAS_SERVICE_ACTIVE=0
 WAS_SERVICE_ENABLED=0
 SERVICE_RESULT="enabled, not started"
@@ -76,13 +63,12 @@ cleanup() {
     [ -z "$CONFIG_REWRITE_TMP" ] || rm -f -- "$CONFIG_REWRITE_TMP"
     [ -z "$ENROLL_OUTPUT" ] || rm -f -- "$ENROLL_OUTPUT"
     [ -z "$CLIENT_BLOCK_TMP" ] || rm -f -- "$CLIENT_BLOCK_TMP"
-    [ -z "$BINARY_INSTALL_TMP" ] || rm -f -- "$BINARY_INSTALL_TMP"
-    [ -z "$PROBE_INSTALL_TMP" ] || rm -f -- "$PROBE_INSTALL_TMP"
-    [ -z "$MAINTENANCE_INSTALL_TMP" ] || rm -f -- "$MAINTENANCE_INSTALL_TMP"
-    [ -z "$BOOTSTRAP_INSTALL_TMP" ] || rm -f -- "$BOOTSTRAP_INSTALL_TMP"
-    [ -z "$UNIT_INSTALL_TMP" ] || rm -f -- "$UNIT_INSTALL_TMP"
-    [ -z "$PROMETHEUS_RULES_INSTALL_TMP" ] || rm -f -- "$PROMETHEUS_RULES_INSTALL_TMP"
-    [ -z "$GRAFANA_DASHBOARD_INSTALL_TMP" ] || rm -f -- "$GRAFANA_DASHBOARD_INSTALL_TMP"
+    if [ -n "$STAGE_MANIFEST" ] && [ -r "$STAGE_MANIFEST" ]; then
+        while IFS='|' read -r _staged_target staged_tmp; do
+            [ -z "$staged_tmp" ] || rm -f -- "$staged_tmp"
+        done <"$STAGE_MANIFEST"
+        rm -f -- "$STAGE_MANIFEST"
+    fi
     [ -z "$UPGRADE_BACKUP_DIR" ] || rm -rf -- "$UPGRADE_BACKUP_DIR"
     [ -z "$TLS_TEMP_DIR" ] || rm -rf -- "$TLS_TEMP_DIR"
     if [ "$cleanup_status" -ne 0 ] && [ "$BASIC_CLIENT_CONFIG_CREATED" -eq 1 ]; then
@@ -98,80 +84,36 @@ die() {
     exit 1
 }
 
+for_each_managed_file() {
+    managed_action=$1
+    "$managed_action" "$BIN_PATH" "masque-server" "$CANDIDATE_BIN" 0755
+    "$managed_action" "$PROBE_PATH" "masque-probe" "$CANDIDATE_PROBE" 0755
+    "$managed_action" "$MAINTENANCE_PATH" "masque-maintain" "$CANDIDATE_MAINTENANCE" 0755
+    "$managed_action" "$BOOTSTRAP_PATH" "install-latest.sh" "$CANDIDATE_BOOTSTRAP" 0755
+    "$managed_action" "$UNIT_PATH" "masque.service" "$PACKAGE_DIR/systemd/masque.service" 0644
+    "$managed_action" "$PROMETHEUS_RULES_PATH" "prometheus-rules.yml" \
+        "$PACKAGE_DIR/monitoring/prometheus-rules.yml" 0644
+    "$managed_action" "$GRAFANA_DASHBOARD_PATH" "grafana-dashboard.json" \
+        "$PACKAGE_DIR/monitoring/grafana-dashboard.json" 0644
+}
+
+rollback_one_file() {
+    managed_target=$1
+    managed_backup=$2
+    if [ -e "$UPGRADE_BACKUP_DIR/$managed_backup" ]; then
+        if ! cp -p -- "$UPGRADE_BACKUP_DIR/$managed_backup" "$managed_target"; then
+            echo "error: could not restore $managed_target" >&2
+            rollback_ok=0
+        fi
+    elif ! rm -f -- "$managed_target"; then
+        echo "error: could not remove the newly installed $managed_target" >&2
+        rollback_ok=0
+    fi
+}
+
 rollback_installation() {
     rollback_ok=1
-
-    if [ "$HAD_BINARY" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/masque-server" "$BIN_PATH"; then
-            echo "error: could not restore $BIN_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$BIN_PATH"; then
-        echo "error: could not remove the newly installed $BIN_PATH" >&2
-        rollback_ok=0
-    fi
-
-    if [ "$HAD_PROBE" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/masque-probe" "$PROBE_PATH"; then
-            echo "error: could not restore $PROBE_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$PROBE_PATH"; then
-        echo "error: could not remove the newly installed $PROBE_PATH" >&2
-        rollback_ok=0
-    fi
-
-    if [ "$HAD_MAINTENANCE" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/masque-maintain" "$MAINTENANCE_PATH"; then
-            echo "error: could not restore $MAINTENANCE_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$MAINTENANCE_PATH"; then
-        echo "error: could not remove the newly installed $MAINTENANCE_PATH" >&2
-        rollback_ok=0
-    fi
-
-    if [ "$HAD_BOOTSTRAP" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/install-latest.sh" "$BOOTSTRAP_PATH"; then
-            echo "error: could not restore $BOOTSTRAP_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$BOOTSTRAP_PATH"; then
-        echo "error: could not remove the newly installed $BOOTSTRAP_PATH" >&2
-        rollback_ok=0
-    fi
-
-    if [ "$HAD_UNIT" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/masque.service" "$UNIT_PATH"; then
-            echo "error: could not restore $UNIT_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$UNIT_PATH"; then
-        echo "error: could not remove the newly installed $UNIT_PATH" >&2
-        rollback_ok=0
-    fi
-
-    if [ "$HAD_PROMETHEUS_RULES" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/prometheus-rules.yml" \
-            "$PROMETHEUS_RULES_PATH"; then
-            echo "error: could not restore $PROMETHEUS_RULES_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$PROMETHEUS_RULES_PATH"; then
-        echo "error: could not remove the newly installed $PROMETHEUS_RULES_PATH" >&2
-        rollback_ok=0
-    fi
-
-    if [ "$HAD_GRAFANA_DASHBOARD" -eq 1 ]; then
-        if ! cp -p -- "$UPGRADE_BACKUP_DIR/grafana-dashboard.json" \
-            "$GRAFANA_DASHBOARD_PATH"; then
-            echo "error: could not restore $GRAFANA_DASHBOARD_PATH" >&2
-            rollback_ok=0
-        fi
-    elif ! rm -f -- "$GRAFANA_DASHBOARD_PATH"; then
-        echo "error: could not remove the newly installed $GRAFANA_DASHBOARD_PATH" >&2
-        rollback_ok=0
-    fi
+    for_each_managed_file rollback_one_file
 
     if ! systemctl daemon-reload; then
         echo "error: systemd did not reload the restored unit" >&2
@@ -733,38 +675,19 @@ check_config_compatibility() {
     printf '%s\n' "$CHECK_CONFIG_OUTPUT"
 }
 
+snapshot_one_file() {
+    managed_target=$1
+    managed_backup=$2
+    if [ -e "$managed_target" ]; then
+        cp -p -- "$managed_target" "$UPGRADE_BACKUP_DIR/$managed_backup"
+    fi
+}
+
 snapshot_installed_files() {
     UPGRADE_BACKUP_DIR=$(mktemp -d /var/tmp/masque-upgrade.XXXXXX)
     chmod 0700 "$UPGRADE_BACKUP_DIR"
 
-    if [ -e "$BIN_PATH" ]; then
-        cp -p -- "$BIN_PATH" "$UPGRADE_BACKUP_DIR/masque-server"
-        HAD_BINARY=1
-    fi
-    if [ -e "$PROBE_PATH" ]; then
-        cp -p -- "$PROBE_PATH" "$UPGRADE_BACKUP_DIR/masque-probe"
-        HAD_PROBE=1
-    fi
-    if [ -e "$MAINTENANCE_PATH" ]; then
-        cp -p -- "$MAINTENANCE_PATH" "$UPGRADE_BACKUP_DIR/masque-maintain"
-        HAD_MAINTENANCE=1
-    fi
-    if [ -e "$BOOTSTRAP_PATH" ]; then
-        cp -p -- "$BOOTSTRAP_PATH" "$UPGRADE_BACKUP_DIR/install-latest.sh"
-        HAD_BOOTSTRAP=1
-    fi
-    if [ -e "$UNIT_PATH" ]; then
-        cp -p -- "$UNIT_PATH" "$UPGRADE_BACKUP_DIR/masque.service"
-        HAD_UNIT=1
-    fi
-    if [ -e "$PROMETHEUS_RULES_PATH" ]; then
-        cp -p -- "$PROMETHEUS_RULES_PATH" "$UPGRADE_BACKUP_DIR/prometheus-rules.yml"
-        HAD_PROMETHEUS_RULES=1
-    fi
-    if [ -e "$GRAFANA_DASHBOARD_PATH" ]; then
-        cp -p -- "$GRAFANA_DASHBOARD_PATH" "$UPGRADE_BACKUP_DIR/grafana-dashboard.json"
-        HAD_GRAFANA_DASHBOARD=1
-    fi
+    for_each_managed_file snapshot_one_file
     if systemctl is-active --quiet masque.service; then
         WAS_SERVICE_ACTIVE=1
     fi
@@ -773,41 +696,31 @@ snapshot_installed_files() {
     fi
 }
 
+stage_one_file() {
+    managed_target=$1
+    managed_backup=$2
+    managed_source=$3
+    managed_mode=$4
+    staged_tmp=$(mktemp "$(dirname -- "$managed_target")/.${managed_backup}.install.XXXXXX")
+    printf '%s|%s\n' "$managed_target" "$staged_tmp" >>"$STAGE_MANIFEST"
+    install -m "$managed_mode" "$managed_source" "$staged_tmp"
+}
+
 install_program_and_unit() {
-    BINARY_INSTALL_TMP=$(mktemp /usr/local/bin/.masque-server.install.XXXXXX)
-    PROBE_INSTALL_TMP=$(mktemp /usr/local/bin/.masque-probe.install.XXXXXX)
-    MAINTENANCE_INSTALL_TMP=$(mktemp /usr/local/sbin/.masque-maintain.install.XXXXXX)
-    BOOTSTRAP_INSTALL_TMP=$(mktemp "$LIBEXEC_DIR/.install-latest.install.XXXXXX")
-    UNIT_INSTALL_TMP=$(mktemp /etc/systemd/system/.masque.service.install.XXXXXX)
-    PROMETHEUS_RULES_INSTALL_TMP=$(mktemp "$MONITORING_DIR/.prometheus-rules.install.XXXXXX")
-    GRAFANA_DASHBOARD_INSTALL_TMP=$(mktemp "$MONITORING_DIR/.grafana-dashboard.install.XXXXXX")
-    install -m 0755 "$CANDIDATE_BIN" "$BINARY_INSTALL_TMP"
-    install -m 0755 "$CANDIDATE_PROBE" "$PROBE_INSTALL_TMP"
-    install -m 0755 "$CANDIDATE_MAINTENANCE" "$MAINTENANCE_INSTALL_TMP"
-    install -m 0755 "$CANDIDATE_BOOTSTRAP" "$BOOTSTRAP_INSTALL_TMP"
-    install -m 0644 "$PACKAGE_DIR/systemd/masque.service" "$UNIT_INSTALL_TMP"
-    install -m 0644 "$PACKAGE_DIR/monitoring/prometheus-rules.yml" \
-        "$PROMETHEUS_RULES_INSTALL_TMP"
-    install -m 0644 "$PACKAGE_DIR/monitoring/grafana-dashboard.json" \
-        "$GRAFANA_DASHBOARD_INSTALL_TMP"
+    old_umask=$(umask)
+    umask 077
+    STAGE_MANIFEST=$(mktemp /var/tmp/masque-stage.XXXXXX)
+    umask "$old_umask"
+    for_each_managed_file stage_one_file
 
     snapshot_installed_files
     ROLLBACK_PENDING=1
 
-    mv -f -- "$BINARY_INSTALL_TMP" "$BIN_PATH"
-    BINARY_INSTALL_TMP=
-    mv -f -- "$PROBE_INSTALL_TMP" "$PROBE_PATH"
-    PROBE_INSTALL_TMP=
-    mv -f -- "$MAINTENANCE_INSTALL_TMP" "$MAINTENANCE_PATH"
-    MAINTENANCE_INSTALL_TMP=
-    mv -f -- "$BOOTSTRAP_INSTALL_TMP" "$BOOTSTRAP_PATH"
-    BOOTSTRAP_INSTALL_TMP=
-    mv -f -- "$UNIT_INSTALL_TMP" "$UNIT_PATH"
-    UNIT_INSTALL_TMP=
-    mv -f -- "$PROMETHEUS_RULES_INSTALL_TMP" "$PROMETHEUS_RULES_PATH"
-    PROMETHEUS_RULES_INSTALL_TMP=
-    mv -f -- "$GRAFANA_DASHBOARD_INSTALL_TMP" "$GRAFANA_DASHBOARD_PATH"
-    GRAFANA_DASHBOARD_INSTALL_TMP=
+    while IFS='|' read -r managed_target staged_tmp; do
+        mv -f -- "$staged_tmp" "$managed_target"
+    done <"$STAGE_MANIFEST"
+    rm -f -- "$STAGE_MANIFEST"
+    STAGE_MANIFEST=
 
     systemctl daemon-reload
     systemctl enable masque.service

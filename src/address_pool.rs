@@ -241,7 +241,10 @@ impl AddressPool {
         let mut checked = 0u64;
         let total_usable = (max_hosts - 2) as u64;
 
-        while checked < total_usable {
+        // Each probe visits a distinct host. At most the occupied count can
+        // fail before finding a free host, even in a very large network.
+        let probe_limit = total_usable.min(self.occupied_probe_limit());
+        while checked < probe_limit {
             // Wrap around if we've gone past the usable range.
             if self.v4_next >= max_hosts {
                 self.v4_next = 2;
@@ -275,8 +278,7 @@ impl AddressPool {
         }
 
         let total_usable = host_mask - 1;
-        // Cap iteration to avoid spinning on enormous /64 pools.
-        let max_iter = total_usable.min(u64::MAX as u128) as u64;
+        let max_iter = total_usable.min(u128::from(self.occupied_probe_limit())) as u64;
         let mut checked = 0u64;
 
         while checked < max_iter {
@@ -300,6 +302,13 @@ impl AddressPool {
         }
 
         Err(PoolError::Exhausted)
+    }
+
+    fn occupied_probe_limit(&self) -> u64 {
+        self.allocated
+            .len()
+            .saturating_add(self.reserved.len())
+            .saturating_add(1) as u64
     }
 
     /// Release an address back to the pool.

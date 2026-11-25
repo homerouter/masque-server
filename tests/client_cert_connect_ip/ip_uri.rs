@@ -144,7 +144,8 @@ fn standard_ip_query_template_over_http3() {
     let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
     config.listeners[0].auth.enabled = false;
     config.ip_proxy.uri_template = "/vpn{?target,ipproto}".into();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_anonymous(peer).unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();

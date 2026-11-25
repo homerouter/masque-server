@@ -34,23 +34,23 @@ pub fn encode(frame: &CapsuleFrame, buf: &mut Vec<u8>) {
 ///
 /// This avoids constructing an owned [`CapsuleFrame`] on relay paths that
 /// already have the payload in a reusable receive buffer.
-pub fn encode_datagram(payload: &[u8], buf: &mut Vec<u8>) {
+pub fn encode_datagram(payload: &[u8], buf: &mut impl bytes::BufMut) {
     encode_raw(CAPSULE_DATAGRAM, payload, buf);
 }
 
 /// Encode a DATAGRAM capsule whose HTTP Datagram payload uses Context ID zero.
-pub fn encode_datagram_context_zero(payload: &[u8], buf: &mut Vec<u8>) {
-    varint::encode_to_vec(CAPSULE_DATAGRAM, buf).expect("capsule type fits varint");
-    varint::encode_to_vec((payload.len() + 1) as u64, buf).expect("capsule length fits varint");
-    buf.push(0); // Context ID zero.
-    buf.extend_from_slice(payload);
+pub fn encode_datagram_context_zero(payload: &[u8], buf: &mut impl bytes::BufMut) {
+    varint::encode_to_buf(CAPSULE_DATAGRAM, buf).expect("capsule type fits varint");
+    varint::encode_to_buf((payload.len() + 1) as u64, buf).expect("capsule length fits varint");
+    buf.put_u8(0); // Context ID zero.
+    buf.put_slice(payload);
 }
 
 /// Encode a raw capsule: Type(varint) + Length(varint) + Value.
-fn encode_raw(capsule_type: u64, value: &[u8], buf: &mut Vec<u8>) {
-    varint::encode_to_vec(capsule_type, buf).expect("capsule type fits varint");
-    varint::encode_to_vec(value.len() as u64, buf).expect("capsule length fits varint");
-    buf.extend_from_slice(value);
+fn encode_raw(capsule_type: u64, value: &[u8], buf: &mut impl bytes::BufMut) {
+    varint::encode_to_buf(capsule_type, buf).expect("capsule type fits varint");
+    varint::encode_to_buf(value.len() as u64, buf).expect("capsule length fits varint");
+    buf.put_slice(value);
 }
 
 /// Encode a list of AssignedAddress / RequestedAddress entries.

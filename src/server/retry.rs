@@ -8,13 +8,15 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
-use ring::{aead, error::Unspecified, rand::SecureRandom};
-
 use crate::config::QuicRetryMode;
+use crate::crypto::{
+    AES_256_GCM_KEY_LEN, AES_256_GCM_NONCE_LEN, AES_256_GCM_TAG_LEN, Aes256GcmKey, rand_bytes,
+};
 
 const TOKEN_VERSION: u8 = 1;
-const NONCE_LEN: usize = aead::NONCE_LEN;
-const TAG_LEN: usize = 16;
+const KEY_LEN: usize = AES_256_GCM_KEY_LEN;
+const NONCE_LEN: usize = AES_256_GCM_NONCE_LEN;
+const TAG_LEN: usize = AES_256_GCM_TAG_LEN;
 // Bound the encoded version, timestamp, source IP, listener IP/port/scope,
 // and length-prefixed original CID. Encrypt the fields without extra padding.
 const MIN_BODY_LEN: usize = 1 + 8 + (1 + 4) + (1 + 4 + 2 + 4) + 1 + 1;
@@ -23,16 +25,32 @@ const MIN_TOKEN_LEN: usize = NONCE_LEN + MIN_BODY_LEN + TAG_LEN;
 const MAX_TOKEN_LEN: usize = NONCE_LEN + MAX_BODY_LEN + TAG_LEN;
 const TOKEN_CONTEXT: &[u8] = b"quic retry address validation";
 
+#[derive(Debug)]
+pub(super) struct RetryTokenError;
+
+impl From<boring::error::ErrorStack> for RetryTokenError {
+    fn from(_: boring::error::ErrorStack) -> Self {
+        Self
+    }
+}
+
+impl From<crate::crypto::AeadError> for RetryTokenError {
+    fn from(_: crate::crypto::AeadError) -> Self {
+        Self
+    }
+}
+
 pub(super) struct RetryTokenCodec {
-    key: aead::LessSafeKey,
+    key: Aes256GcmKey,
     epoch: Instant,
     ttl: Duration,
 }
 
 impl RetryTokenCodec {
-    pub(super) fn new(key: &[u8], ttl: Duration) -> Result<Self, Unspecified> {
+    pub(super) fn new(key: &[u8], ttl: Duration) -> Result<Self, RetryTokenError> {
+        let key: &[u8; KEY_LEN] = key.try_into().map_err(|_| RetryTokenError)?;
         Ok(Self {
-            key: aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, key)?),
+            key: Aes256GcmKey::new(key)?,
             epoch: Instant::now(),
             ttl,
         })
@@ -43,28 +61,24 @@ impl RetryTokenCodec {
         source: SocketAddr,
         local: SocketAddr,
         original_dcid: &quiche::ConnectionId<'_>,
-    ) -> Result<Vec<u8>, Unspecified> {
+    ) -> Result<Vec<u8>, RetryTokenError> {
         if !(1..=quiche::MAX_CONN_ID_LEN).contains(&original_dcid.len()) {
-            return Err(Unspecified);
+            return Err(RetryTokenError);
         }
         let mut nonce = [0; NONCE_LEN];
-        ring::rand::SystemRandom::new().fill(&mut nonce)?;
-        let mut body = Vec::with_capacity(MAX_BODY_LEN + TAG_LEN);
+        rand_bytes(&mut nonce)?;
+
+        let mut body = Vec::with_capacity(MAX_TOKEN_LEN);
+        body.extend_from_slice(&nonce);
         body.push(TOKEN_VERSION);
         body.extend_from_slice(&self.epoch.elapsed().as_secs().to_be_bytes());
-        encode_ip(canonical_ip(source.ip()), &mut body);
+        encode_ip(source.ip().to_canonical(), &mut body);
         encode_socket(canonical_socket(local), &mut body);
         body.push(original_dcid.len() as u8);
         body.extend_from_slice(original_dcid);
-        self.key.seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key(nonce),
-            aead::Aad::from(TOKEN_CONTEXT),
-            &mut body,
-        )?;
-        let mut token = Vec::with_capacity(NONCE_LEN + body.len());
-        token.extend_from_slice(&nonce);
-        token.extend_from_slice(&body);
-        Ok(token)
+        self.key
+            .seal_in_place_append_tag(&nonce, TOKEN_CONTEXT, &mut body, NONCE_LEN)?;
+        Ok(body)
     }
 
     pub(super) fn validate(
@@ -88,16 +102,11 @@ impl RetryTokenCodec {
         if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) {
             return None;
         }
-        let nonce: [u8; NONCE_LEN] = token[..NONCE_LEN].try_into().ok()?;
-        let mut ciphertext = token[NONCE_LEN..].to_vec();
+        let nonce: &[u8; NONCE_LEN] = token[..NONCE_LEN].try_into().ok()?;
+        let mut storage = [0_u8; MAX_BODY_LEN];
         let body = self
             .key
-            .open_in_place(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(TOKEN_CONTEXT),
-                &mut ciphertext,
-            )
-            .ok()?;
+            .open(nonce, TOKEN_CONTEXT, &token[NONCE_LEN..], &mut storage)?;
 
         let mut cursor = 0usize;
         if *take(body, &mut cursor, 1)?.first()? != TOKEN_VERSION {
@@ -108,7 +117,7 @@ impl RetryTokenCodec {
             return None;
         }
 
-        if decode_ip(body, &mut cursor)? != canonical_ip(source.ip()) {
+        if decode_ip(body, &mut cursor)? != source.ip().to_canonical() {
             return None;
         }
         if decode_socket(body, &mut cursor)? != canonical_socket(local) {
@@ -191,29 +200,12 @@ fn decode_socket(bytes: &[u8], cursor: &mut usize) -> Option<SocketAddr> {
     }
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
-    }
-}
-
 fn canonical_socket(address: SocketAddr) -> SocketAddr {
-    match address {
-        SocketAddr::V4(address) => SocketAddr::V4(address),
-        SocketAddr::V6(address) => match address.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::new(IpAddr::V4(ip), address.port()),
-            None => SocketAddr::V6(SocketAddrV6::new(
-                *address.ip(),
-                address.port(),
-                0,
-                address.scope_id(),
-            )),
-        },
+    let mut canonical = SocketAddr::new(address.ip().to_canonical(), address.port());
+    if let (SocketAddr::V6(orig), SocketAddr::V6(canon)) = (address, &mut canonical) {
+        canon.set_scope_id(orig.scope_id());
     }
+    canonical
 }
 
 #[cfg(test)]

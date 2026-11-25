@@ -7,15 +7,17 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use boring::error::ErrorStack;
+use boring::ex_data::Index;
 use boring::nid::Nid;
 use boring::pkey::{PKey, Public};
-use boring::ssl::{SslAlert, SslContextBuilder, SslVerifyError, SslVerifyMode};
-use boring::x509::X509;
+use boring::ssl::{Ssl, SslAlert, SslContextBuilder, SslRef, SslVerifyError, SslVerifyMode};
+use boring::x509::{X509, X509Ref};
 use tracing::{debug, warn};
 
 use crate::config::ClientEntry;
@@ -181,7 +183,12 @@ impl ClientRegistry {
     /// subject and a fresh serial per connection, so its chain, validity, and
     /// name carry no information worth checking.
     pub fn identify(&self, cert_der: &[u8]) -> Result<Arc<ClientIdentity>, IdentityError> {
-        let spki = spki_from_cert_der(cert_der).map_err(|_| IdentityError::MalformedCertificate)?;
+        let cert = X509::from_der(cert_der).map_err(|_| IdentityError::MalformedCertificate)?;
+        self.identify_certificate(&cert)
+    }
+
+    fn identify_certificate(&self, cert: &X509Ref) -> Result<Arc<ClientIdentity>, IdentityError> {
+        let spki = spki_from_certificate(cert).map_err(|_| IdentityError::MalformedCertificate)?;
         match self.by_spki.get(&spki) {
             Some(identity) => Ok(Arc::clone(identity)),
             // Hand back the key so the operator can paste it straight into a
@@ -205,6 +212,7 @@ pub struct SharedRoster {
     /// Event loops compare this against the generation they last acted on, so
     /// a reload costs one atomic read per sweep rather than a rescan.
     generation: AtomicU64,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for SharedRoster {
@@ -218,6 +226,7 @@ impl SharedRoster {
         Self {
             current: RwLock::new(Arc::new(registry)),
             generation: AtomicU64::new(0),
+            changes: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -228,15 +237,49 @@ impl SharedRoster {
 
     /// Install a new roster, returning its generation.
     pub fn replace(&self, registry: ClientRegistry) -> u64 {
-        *self.current.write().expect("roster poisoned") = Arc::new(registry);
-        // Released after the write, so an event loop that observes the new
-        // generation is guaranteed to read the new roster.
-        self.generation.fetch_add(1, Ordering::Release) + 1
+        let mut current = self.current.write().expect("roster poisoned");
+        *current = Arc::new(registry);
+        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
+        self.changes.send_replace(());
+        generation
     }
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn handshake_identity(&self, ssl: &SslRef) -> Option<(Arc<ClientIdentity>, u64)> {
+        let current = self.current.read().expect("roster poisoned");
+        let generation = self.generation();
+        let identity = if let Some((cached, verified_generation)) =
+            identity_index().ok().and_then(|index| ssl.ex_data(index))
+        {
+            if generation == *verified_generation {
+                Arc::clone(cached)
+            } else {
+                Arc::clone(current.lookup_key(&cached.key)?)
+            }
+        } else {
+            let cert = ssl.peer_certificate()?;
+            current.identify_certificate(&cert).ok()?
+        };
+        Some((identity, generation))
+    }
+}
+
+type IdentityIndex = Index<Ssl, (Arc<ClientIdentity>, u64)>;
+
+fn identity_index() -> anyhow::Result<IdentityIndex> {
+    static INDEX: OnceLock<Result<IdentityIndex, ErrorStack>> = OnceLock::new();
+    INDEX
+        .get_or_init(Ssl::new_ex_index)
+        .as_ref()
+        .copied()
+        .map_err(|error| anyhow::anyhow!("failed to initialize TLS identity cache: {error}"))
 }
 
 /// Configure a TLS server context to require a client certificate and admit
@@ -247,7 +290,9 @@ impl SharedRoster {
 pub(crate) fn configure_client_cert_verification(
     builder: &mut SslContextBuilder,
     roster: Arc<SharedRoster>,
-) {
+    cache_identity: bool,
+) -> anyhow::Result<()> {
+    let index = cache_identity.then(identity_index).transpose()?;
     let mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
     builder.set_custom_verify_callback(mode, move |ssl| {
         let denied = Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED));
@@ -256,14 +301,16 @@ pub(crate) fn configure_client_cert_verification(
             warn!("rejecting client that presented no certificate");
             return denied;
         };
-        let Ok(der) = cert.to_der() else {
-            warn!("rejecting client certificate that could not be re-encoded");
-            return denied;
+        let (result, generation) = {
+            let current = roster.current.read().expect("roster poisoned");
+            (current.identify_certificate(&cert), roster.generation())
         };
-
-        match roster.load().identify(&der) {
+        match result {
             Ok(identity) => {
                 debug!(client = %identity.name, "client certificate accepted");
+                if let Some(index) = index {
+                    ssl.set_ex_data(index, (identity, generation));
+                }
                 Ok(())
             }
             Err(IdentityError::UnknownKey(key)) => {
@@ -279,6 +326,7 @@ pub(crate) fn configure_client_cert_verification(
             }
         }
     });
+    Ok(())
 }
 
 /// Why a presented client certificate was not accepted.
@@ -312,6 +360,10 @@ impl std::error::Error for IdentityError {}
 /// Extract the canonical SubjectPublicKeyInfo DER from a certificate.
 pub fn spki_from_cert_der(cert_der: &[u8]) -> anyhow::Result<Vec<u8>> {
     let cert = X509::from_der(cert_der).context("certificate is not valid DER")?;
+    spki_from_certificate(&cert)
+}
+
+fn spki_from_certificate(cert: &X509Ref) -> anyhow::Result<Vec<u8>> {
     let key = cert.public_key().context("certificate has no public key")?;
     canonical_spki(&key)
 }

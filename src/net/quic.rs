@@ -82,47 +82,46 @@ impl RecvPacketBatch {
 
     #[cfg(target_os = "linux")]
     fn recv_mmsg(&mut self, fd: std::os::fd::RawFd) -> io::Result<usize> {
+        use std::mem::MaybeUninit;
         use std::os::raw::c_void;
 
         // These contain raw pointers into `self.slots`, so they are rebuilt on
         // the stack for every syscall and never survive this function.
-        // SAFETY: Zero is a valid initial representation for iovec/mmsghdr.
-        let mut iovecs: [libc::iovec; MAX_BATCH_PACKETS] = unsafe { std::mem::zeroed() };
-        // SAFETY: See above; every header submitted to the kernel is filled in
-        // below before the syscall.
-        let mut messages: [libc::mmsghdr; MAX_BATCH_PACKETS] = unsafe { std::mem::zeroed() };
+        let mut iovecs = [MaybeUninit::<libc::iovec>::uninit(); MAX_BATCH_PACKETS];
+        let mut messages = [MaybeUninit::<libc::mmsghdr>::uninit(); MAX_BATCH_PACKETS];
 
         let count = self.slots.len().min(MAX_BATCH_PACKETS);
         for (index, slot) in self.slots.iter_mut().take(count).enumerate() {
             slot.len = 0;
             slot.segment_size = 0;
             slot.from = None;
-            // SAFETY: These are plain C storage values whose zero state is
-            // used only as output storage for the kernel.
-            slot.address = unsafe { std::mem::zeroed() };
-            slot.control = ControlBuffer::default();
-
-            iovecs[index] = libc::iovec {
+            let iovec = iovecs[index].write(libc::iovec {
                 iov_base: slot.buffer.as_mut_ptr().cast::<c_void>(),
                 iov_len: slot.buffer.len(),
-            };
-
-            let header = &mut messages[index].msg_hdr;
+            });
+            // SAFETY: The all-zero message header has valid null pointers and
+            // scalar fields. This initializes only a submitted header and
+            // takes care of the private ABI padding on musl.
+            let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
             header.msg_name = (&mut slot.address as *mut libc::sockaddr_storage).cast::<c_void>();
             header.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
-            header.msg_iov = &mut iovecs[index];
+            header.msg_iov = iovec;
             header.msg_iovlen = 1;
             header.msg_control = slot.control.as_mut_ptr().cast::<c_void>();
             header.msg_controllen = slot.control.len() as _;
             header.msg_flags = 0;
+            messages[index].write(libc::mmsghdr {
+                msg_hdr: header,
+                msg_len: 0,
+            });
         }
 
-        // SAFETY: Every mmsghdr points to live, writable storage for the
-        // duration of the syscall. The socket is nonblocking.
+        // SAFETY: The first `count` messages are initialized and point to live,
+        // writable storage for the duration of this nonblocking syscall.
         let result = unsafe {
             libc::recvmmsg(
                 fd,
-                messages.as_mut_ptr(),
+                messages.as_mut_ptr().cast::<libc::mmsghdr>(),
                 count as libc::c_uint,
                 libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
@@ -134,6 +133,9 @@ impl RecvPacketBatch {
 
         let received = (result as usize).min(count);
         for (message, slot) in messages.iter().zip(self.slots.iter_mut()).take(received) {
+            // SAFETY: `received` is bounded by the initialized prefix. The
+            // kernel returned the length and flags for each of these entries.
+            let message = unsafe { message.assume_init_ref() };
             if message.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
                 continue;
             }

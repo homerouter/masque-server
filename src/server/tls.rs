@@ -95,7 +95,7 @@ impl TlsIdentity {
             );
         }
 
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut digest = boring::sha::Sha256::new();
         for certificate in std::iter::once(&leaf).chain(&certificates) {
             let der = certificate.to_der()?;
             digest.update(&(der.len() as u64).to_be_bytes());
@@ -105,7 +105,7 @@ impl TlsIdentity {
             leaf,
             chain: certificates,
             private_key,
-            fingerprint: digest.finish().as_ref().try_into().unwrap(),
+            fingerprint: digest.finish(),
         };
 
         // Exercise the exact per-connection installation path during startup

@@ -39,14 +39,14 @@ impl Shard {
         };
         let current = roster.load();
 
-        let mut revoked: Vec<quiche::ConnectionId<'static>> = Vec::new();
+        let mut revoked = Vec::new();
         for (conn_id, client) in &self.connections {
             let Some(identity) = client.identity.as_deref() else {
                 continue;
             };
             if !current.still_authorizes(identity) {
                 info!(client = %identity.name, "disconnecting client removed from the roster");
-                revoked.push(conn_id.clone());
+                revoked.push(*conn_id);
             }
         }
 
@@ -62,7 +62,7 @@ impl Shard {
 
     pub(super) fn cleanup_idle_tunnels(&mut self, timeout: Duration) {
         // Collect idle IP tunnel info so we can clean up after the loop.
-        let mut idle_ip_tunnels: Vec<(quiche::ConnectionId<'static>, u64, u64)> = Vec::new();
+        let mut idle_ip_tunnels = Vec::new();
         let dirty = &mut self.dirty;
 
         for (conn_id, client) in &mut self.connections {
@@ -194,7 +194,7 @@ impl Shard {
                         .is_some_and(capsules::CapsuleStream::has_partial_output);
                 close_idle_stream(quic, h3.as_mut(), *stream_id, reset);
                 wrote = true;
-                idle_ip_tunnels.push((conn_id.clone(), *stream_id, *index));
+                idle_ip_tunnels.push((*conn_id, *stream_id));
             }
 
             if wrote {
@@ -214,9 +214,9 @@ impl Shard {
         }
 
         // Now tear down idle IP tunnels (needs &mut self fields).
-        for (conn_id, stream_id, conn_idx) in idle_ip_tunnels {
+        for (conn_id, stream_id) in idle_ip_tunnels {
             if let Some(client) = self.connections.get_mut(&conn_id) {
-                Self::teardown_ip_tunnel(&self.shared, client, stream_id, conn_idx);
+                Self::teardown_ip_tunnel(&self.shared, client, stream_id, conn_id);
             }
         }
     }

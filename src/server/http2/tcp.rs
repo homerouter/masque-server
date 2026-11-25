@@ -4,7 +4,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use h2::Reason;
 use h2::server::SendResponse;
 use http::{Response, StatusCode};
@@ -16,10 +16,24 @@ use super::ConnectionContext;
 use super::support::{
     Activity, TunnelMetricsGuard, send_data, send_error, until_reset, wait_until_idle,
 };
+use crate::metrics::TunnelProtocol;
 use crate::tunnel::tcp::{TcpSetupFailure, resolve_and_connect};
 use crate::uri::TcpTarget;
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
+
+fn take_response_chunk(buf: &mut BytesMut) -> Bytes {
+    // h2 charges the queued payload length. Hand off the slab directly when
+    // the payload accounts for at least half of it so Bytes stays unshared
+    // Vec storage; copy short reads so the slab remains reusable.
+    if buf.len() >= READ_CHUNK_SIZE / 2 {
+        std::mem::take(buf).freeze()
+    } else {
+        let data = Bytes::copy_from_slice(buf);
+        buf.clear();
+        data
+    }
+}
 
 pub(super) async fn serve(
     stream_id: u32,
@@ -51,7 +65,7 @@ pub(super) async fn serve(
     let response = Response::builder().status(StatusCode::OK).body(())?;
     let mut send = respond.send_response(response, false)?;
     info!(stream_id, %target_addr, transport = "http2", "TCP tunnel established");
-    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), 0);
+    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), TunnelProtocol::Tcp);
     let activity = Arc::new(Activity::new());
     let (mut target_read, mut target_write) = stream.into_split();
 
@@ -69,22 +83,53 @@ pub(super) async fn serve(
         tokio::pin!(client_to_target);
         {
             let target_to_client = async {
-                let mut buf = vec![0_u8; READ_CHUNK_SIZE];
+                let mut buf = BytesMut::with_capacity(READ_CHUNK_SIZE);
                 loop {
+                    if buf.capacity() < READ_CHUNK_SIZE {
+                        buf = BytesMut::with_capacity(READ_CHUNK_SIZE);
+                    }
+                    let mut chunk = (&mut buf).limit(READ_CHUNK_SIZE);
                     let read = tokio::select! {
                         // The request body stops reporting resets after upload FIN.
                         biased;
                         reset = poll_fn(|cx| send.poll_reset(cx)) => {
                             return Err(h2::Error::from(reset?).into());
                         }
-                        read = target_read.read(&mut buf) => read?,
+                        read = target_read.read_buf(&mut chunk) => read?,
                     };
                     if read == 0 {
                         send_data(&mut send, Bytes::new(), true).await?;
                         return Ok::<_, anyhow::Error>(());
                     }
+                    let mut eof = false;
+                    let mut pending_error = None;
+                    while buf.len() < READ_CHUNK_SIZE {
+                        let remaining = READ_CHUNK_SIZE - buf.len();
+                        let mut tail = (&mut buf).limit(remaining);
+                        match target_read.try_read_buf(&mut tail) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => {
+                                pending_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
                     activity.touch();
-                    send_data(&mut send, Bytes::copy_from_slice(&buf[..read]), false).await?;
+                    send_data(&mut send, take_response_chunk(&mut buf), eof).await?;
+                    if let Some(error) = pending_error {
+                        return Err(error.into());
+                    }
+                    if eof {
+                        return Ok::<_, anyhow::Error>(());
+                    }
                 }
             };
             tokio::pin!(target_to_client);
@@ -113,4 +158,33 @@ pub(super) async fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_short_reads_leave_the_slab_available_for_bulk_reads() {
+        let mut buf = BytesMut::with_capacity(READ_CHUNK_SIZE);
+        let slab = buf.as_ptr();
+        let mut queued = Vec::new();
+        for (byte, len) in [(1, 1), (2, 64), (3, READ_CHUNK_SIZE / 2 - 1)] {
+            buf.reserve(READ_CHUNK_SIZE);
+            buf.resize(len, byte);
+            queued.push(take_response_chunk(&mut buf));
+            assert!(buf.is_empty());
+            assert_eq!(buf.as_ptr(), slab);
+            assert_eq!(buf.capacity(), READ_CHUNK_SIZE);
+        }
+
+        buf.resize(READ_CHUNK_SIZE, 4);
+        let bulk = take_response_chunk(&mut buf);
+        assert_eq!(buf.capacity(), 0);
+        assert_eq!(bulk.as_ptr(), slab);
+        assert_eq!(bulk.len(), READ_CHUNK_SIZE);
+        assert_eq!(&queued[0][..], &[1]);
+        assert_eq!(&queued[1][..], &[2; 64]);
+        assert_eq!(&queued[2][..], &[3; READ_CHUNK_SIZE / 2 - 1]);
+    }
 }

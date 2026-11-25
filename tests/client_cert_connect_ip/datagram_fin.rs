@@ -3,7 +3,7 @@
 use super::*;
 use masque::capsule::{RequestedAddress, encoder};
 
-fn fixture() -> (TempDir, Client, UdpSocket) {
+fn fixture() -> (TestEnv, Client, UdpSocket) {
     let dir = TempDir::new("native-datagram-fin");
     let key = p256_key();
     let (cert, key) = write_pem(dir.path(), "server", &key, &self_signed(&key, None));
@@ -15,7 +15,8 @@ fn fixture() -> (TempDir, Client, UdpSocket) {
     config.listeners[0].auth.enabled = false;
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_with_windows(
         peer,
         None,
@@ -35,7 +36,14 @@ fn fixture() -> (TempDir, Client, UdpSocket) {
     client.init_h3().unwrap();
     let target = UdpSocket::bind(ephemeral_addr()).unwrap();
     target.set_nonblocking(true).unwrap();
-    (dir, client, target)
+    (
+        TestEnv {
+            _server: server,
+            _dir: dir,
+        },
+        client,
+        target,
+    )
 }
 
 fn udp_request(client: &mut Client, target: &UdpSocket, fin: bool) -> u64 {

@@ -1,8 +1,7 @@
 //! Small IP/UDP requests carried inside CONNECT-IP; no local TUN or raw socket.
 use std::net::{IpAddr, SocketAddr};
 
-use masque::capsule::{AssignedAddress, IpAddress};
-use ring::rand::SecureRandom as _;
+use masque_wire::capsule::{AssignedAddress, IpAddress};
 
 use crate::{protocol::dns_query, report::ProbeFailure};
 
@@ -39,8 +38,7 @@ impl IpExchange {
                 )
             })?;
         let mut random = [0; 32];
-        ring::rand::SystemRandom::new()
-            .fill(&mut random)
+        boring::rand::rand_bytes(&mut random)
             .map_err(|_| invalid("cannot generate IP probe nonce"))?;
         let source_port = 49152 + u16::from_be_bytes([random[0], random[1]]) % 16384;
         let payload = if dns {
@@ -63,8 +61,8 @@ impl IpExchange {
     }
 
     pub fn validate(&self, packet: &[u8]) -> Result<(), ProbeFailure> {
-        let header =
-            masque::ip_packet::parse(packet).map_err(|_| invalid("invalid IP response header"))?;
+        let header = masque_wire::ip_packet::parse(packet)
+            .map_err(|_| invalid("invalid IP response header"))?;
         if header.src != self.target.ip()
             || header.dst != self.source.ip()
             || header.protocol != 17

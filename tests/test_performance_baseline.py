@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import signal
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("performance_baseline", ROOT / "scripts/performance-baseline.py")
@@ -66,9 +68,248 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(self.comparison(candidate=1.3)["status"], "improvement")
         self.assertEqual(self.comparison(candidate=1.01)["status"], "unchanged")
 
+    def paired_comparison(self, runs):
+        result = baseline.compare_paired(runs, baseline.aggregate(runs), 10, 1)
+        self.assertEqual(len(result), 1)
+        return result[0]
+
+    def test_paired_gate_accounts_for_shared_run_drift(self):
+        work = [100, 65, 110, 80, 95]
+        runs = udp_runs(reference=work, candidate=work, rounds=len(work))
+        self.assertEqual(baseline.compare(baseline.aggregate(runs), 10, 1)[0]["status"], "inconclusive")
+        result = self.paired_comparison(runs)
+        self.assertEqual(result["status"], "unchanged")
+        self.assertEqual(result["paired_degradation_bounds_pct"], (0, 0))
+
+    def test_paired_gate_detects_consistent_regression_amid_shared_drift(self):
+        work = [100, 65, 110, 80, 95]
+        runs = udp_runs(reference=work, candidate=[n * 0.8 for n in work], rounds=len(work))
+        result = self.paired_comparison(runs)
+        self.assertEqual(result["status"], "regression")
+        self.assertAlmostEqual(result["paired_median_degradation_pct"], 20)
+
+    def test_paired_gate_keeps_uncertain_regressions_inconclusive(self):
+        result = self.paired_comparison(udp_runs(candidate=[1, 1, 1, 1, 0.8], rounds=5))
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("paired_bound_crosses_regression_threshold", result["inconclusive_reasons"])
+        self.assertEqual(self.paired_comparison(udp_runs(candidate=[1] * 8 + [0.8], rounds=9))["status"], "unchanged")
+
+    def test_paired_gate_requires_enough_complete_rounds(self):
+        result = self.paired_comparison(udp_runs())
+        self.assertIn("insufficient_paired_rounds", result["inconclusive_reasons"])
+        runs = udp_runs(rounds=6)
+        runs[-1]["round"] = 7
+        result = self.paired_comparison(runs)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("unmatched_rounds", result["inconclusive_reasons"])
+
+    def test_paired_gate_preserves_direct_control_and_shortfall_checks(self):
+        result = self.paired_comparison(udp_runs(candidate=0.7, direct_candidate=0.7, rounds=5))
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("direct_control_drift", result["inconclusive_reasons"])
+        result = self.paired_comparison(udp_runs(candidate=1.5, shortfall=5, rounds=5))
+        self.assertEqual(result["status"], "regression")
+
+    def test_udp_shortfall_pairs_guard_throughput_loaded_latency_and_cpu_by_payload(self):
+        runs = resource_runs(rounds=16)
+        reference = [0] * 7 + [5] * 2 + [10] * 7
+        candidate = [2] * 7 + [7] * 2 + [5] * 4 + [12] * 3
+        for run in runs:
+            large = next(r for r in run["records"] if r.get("path") == "masque" and r["payload_bytes"] == 1200)
+            large["response_shortfall_pct"] = (reference if run["label"] == "reference" else candidate)[run["round"]]
+            run["records"].append({"type": "UDP_LOAD_LATENCY_RESULT", "path": "masque", "transport": "http3",
+                                   "payload_bytes": 1200, "load_rtt_p99_us_upper": 100})
+        aggregates = baseline.aggregate(runs)
+        independent = baseline.compare(aggregates, 10, 1)
+        self.assertTrue(all(r["shortfall_increase_pp"] == 0 for r in independent))
+        observed = set()
+        for row in baseline.compare_paired(runs, aggregates, 10, 1):
+            if row.get("payload_bytes") == 1200 or row["metric"].startswith("cpu_secs_per_"):
+                self.assertEqual(row["shortfall_increase_pp"], 2)
+                self.assertEqual(row["paired_shortfall_bounds_pp"], (2, 2))
+                self.assertEqual(row["status"], "regression", row)
+                observed.add(row["metric"])
+            else:
+                self.assertEqual(row["status"], "unchanged", row)
+        self.assertEqual(observed, {"app_goodput_gbps", "load_rtt_p99_us_upper",
+                                    "cpu_secs_per_gib", "cpu_secs_per_million_responses"})
+
+    def test_shortfall_uncertainty_and_missing_measurements_block_load_improvements(self):
+        runs = resource_runs("load", candidate_cpu=1, rounds=5)
+        for run in runs:
+            run["records"][1]["app_goodput_gbps"] = 1 if run["label"] == "reference" else 2
+        load = runs[-1]["records"][1]
+        for value, reason in ((1, None), (2, "paired_shortfall_bound_crosses_threshold"),
+                              (None, "incomplete_paired_shortfall")):
+            with self.subTest(value=value):
+                if value is None:
+                    del load["response_shortfall_pct"]
+                else:
+                    load["response_shortfall_pct"] = value
+                compared = baseline.compare_paired(runs, baseline.aggregate(runs), 10, 1)
+                for row in (r for r in compared if r["metric"] != "peak_rss_bytes"):
+                    if reason is None:
+                        self.assertEqual(row["status"], "improvement", row)
+                    else:
+                        self.assertEqual(row["status"], "inconclusive", row)
+                        self.assertIn(reason, row["inconclusive_reasons"])
+
+    def test_loaded_latency_requires_its_own_shortfall_samples(self):
+        runs = udp_runs(rounds=5)
+        for run in runs:
+            if run["label"] == "candidate":
+                del run["records"][0]["response_shortfall_pct"]
+            run["records"].append({"type": "UDP_LOAD_LATENCY_RESULT", "path": "masque", "transport": "http3",
+                                   "payload_bytes": 64, "load_rtt_p95_us_upper": 100})
+        rows = baseline.compare_paired(runs, baseline.aggregate(runs), 10, 1)
+        self.assertEqual({r["type"] for r in rows}, {"UDP_RESULT", "UDP_LOAD_LATENCY_RESULT"})
+        for row in rows:
+            self.assertEqual(row["status"], "inconclusive", row)
+            self.assertIn("incomplete_paired_shortfall", row["inconclusive_reasons"])
+            self.assertIsNone(row["paired_shortfall_bounds_pp"])
+
+    def test_paired_shortfall_includes_the_exact_decimal_tolerance(self):
+        runs = udp_runs(shortfall=2.14, rounds=5)
+        for run in runs[::2]:
+            run["records"][0]["response_shortfall_pct"] = 1.14
+        row = self.paired_comparison(runs)
+        self.assertEqual(row["paired_shortfall_bounds_pp"], (1, 1))
+        self.assertEqual(row["status"], "unchanged")
+
+    def test_paired_controls_must_be_comparable_within_a_majority_of_pairs(self):
+        self.assertFalse(baseline.direct_values_drifted(1.0, 1.1, 10, "app_goodput_gbps"))
+        for controls in ([0.8, 0.8, 1.0, 1.2, 1.2], [0.8, 1.0, 1.0, 1.0, 1.2, 1.2]):
+            with self.subTest(controls=controls):
+                runs = udp_runs(rounds=len(controls))
+                for run, control in zip(runs[1::2], controls):
+                    run["records"][1]["app_goodput_gbps"] = control
+                result = self.paired_comparison(runs)
+                self.assertIn("direct_control_drift", result["inconclusive_reasons"])
+
+    def test_missing_paired_direct_controls_block_attribution(self):
+        runs = udp_runs(rounds=5)
+        for run in runs:
+            run["records"].pop()
+        result = self.paired_comparison(runs)
+        self.assertIn("incomplete_direct_control", result["inconclusive_reasons"])
+
+    def test_paired_direct_rtt_applies_both_limits_to_each_individual_pair(self):
+        runs = []
+        for number, (before, after) in enumerate([(10, 18), (10, 18), (1000, 1050), (1000, 1050), (100, 130)]):
+            for label, control in (("reference", before), ("candidate", after)):
+                runs.append({"round": number, "case": "udp-h3", "label": label, "records": [
+                    {"type": "UDP_LATENCY_RESULT", "path": "masque", "payload_bytes": 64, "rtt_p95_us": 100},
+                    {"type": "UDP_LATENCY_RESULT", "path": "direct", "payload_bytes": 64, "rtt_p95_us": control},
+                ]})
+        self.assertEqual(self.paired_comparison(runs)["status"], "unchanged")
+
+    def test_fixed_sixteen_pairs_bound_resists_four_isolated_excursions(self):
+        runs = udp_runs(candidate=[1.0] * 12 + [0.70] * 4, rounds=16)
+        self.assertEqual(self.paired_comparison(runs)["status"], "unchanged")
+        runs = udp_runs(candidate=[1.0] * 11 + [0.70] * 5, rounds=16)
+        self.assertEqual(self.paired_comparison(runs)["status"], "inconclusive")
+        self.assertEqual(self.paired_comparison(udp_runs(candidate=0.8, rounds=16))["status"], "regression")
+
+    def test_cli_selects_a_fixed_round_count_and_honors_an_explicit_override(self):
+        def measured(case, label, *_):
+            return {"case": case["name"], "label": label, "records": udp_runs(rounds=1)[0]["records"]}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            server = directory / "masque-server"
+            for binary in (server, directory / "masque-e2e"):
+                binary.touch(mode=0o700)
+            for flags, expected in (([], 3), (["--comparison", "paired"], 16),
+                                    (["--comparison", "paired", "--rounds", "5", "--case", "udp-h3"], 5)):
+                output = directory / str(expected)
+                command = ["benchmark", "--bin-dir", str(directory), "--reference-server", str(server),
+                           "--output", str(output), "--profile", "quick", "--fail-on-regression", *flags]
+                with self.subTest(flags=flags), patch.object(sys, "argv", command), \
+                        patch.object(baseline, "execute", side_effect=measured), patch("builtins.print"):
+                    self.assertEqual(baseline.main(), 0)
+                report = json.loads((output / "report.json").read_text())
+                self.assertEqual(report["config"]["rounds"], expected)
+                self.assertEqual(report["config"]["rtt_samples"], 100 if expected == 3 else 1024)
+                self.assertEqual(report["config"]["setup_cohorts"], 1 if expected == 3 else 9)
+                self.assertEqual(report["config"]["tcp_bytes"], (64 if expected == 3 else 512) * 1024**2)
+                self.assertEqual(len(report["runs"]), expected * 2)
+            selected = directory / "selected"
+            command = ["benchmark", "--bin-dir", str(directory), "--output", str(selected),
+                       "--rounds", "1", "--case", "load-one", "--case", "udp-h2"]
+            with patch.object(sys, "argv", command), patch.object(baseline, "execute", side_effect=measured), \
+                    patch("builtins.print"):
+                self.assertEqual(baseline.main(), 0)
+            report = json.loads((selected / "report.json").read_text())
+            self.assertEqual([case["name"] for case in report["cases"]], ["udp-h2", "load-one"])
+
+    def test_cpu_placement_respects_role_boundaries_and_the_allowed_mask(self):
+        allowed = {0, 2, 4, 6}
+        self.assertEqual(baseline.cpu_roles(["2,0", "4", "6"], allowed),
+                         {"server": [0, 2], "client": [4], "target": [6]})
+        for masks in (["0", "0,2", "4"], ["0", "2", "1"], ["0", "", "2"], ["0-2", "4", "6"]):
+            with self.subTest(masks=masks), self.assertRaises(ValueError):
+                baseline.cpu_roles(masks, allowed)
+
+    def test_repeated_setup_preserves_the_bulk_sample_and_cannot_mask_consistent_slowdown(self):
+        runs = resource_runs("load", rounds=16)
+        for run in runs:
+            load = run["records"][1]
+            normal = 12 if run["label"] == "candidate" else 10
+            load.update(transport="http3", established=8, streams_per_connection=1,
+                        setup_p50_ms=3, setup_p95_ms=9, setup_p99_ms=9)
+            cohort = {**load, "type": "LOAD_SETUP_RESULT", "setup_p95_ms": normal, "setup_p99_ms": normal}
+            run["additional_setup_cohorts"] = [cohort, dict(cohort), dict(cohort), dict(cohort)]
+        normalized = baseline.comparison_records(runs[1])
+        self.assertEqual(normalized[0], baseline.normalize_resources(runs[1]["records"])[0])
+        self.assertEqual(normalized[1]["setup_p99_ms"], 12)
+        self.assertEqual(runs[1]["records"][1]["setup_p99_ms"], 9)
+        def setup_results():
+            return [r for r in baseline.compare_paired(runs, baseline.aggregate(runs), 10, 1)
+                    if r["metric"] == "setup_p99_ms"]
+        result, = setup_results()
+        self.assertEqual((result["status"], result["paired_rounds"]), ("regression", 16))
+        runs[1]["additional_setup_cohorts"].pop()
+        result, = setup_results()
+        self.assertIn("incomparable_setup_cohorts", result["inconclusive_reasons"])
+        runs[1]["additional_setup_cohorts"][0]["established"] = 7
+        with self.assertRaises(ValueError):
+            baseline.comparison_records(runs[1])
+        runs[1]["records"][1].pop("streams_per_connection")
+        with self.assertRaises(ValueError):
+            baseline.comparison_records(runs[1])
+
     def test_machine_records_reject_unsafe_strings_and_non_finite_values(self):
         for line in ["UDP_RESULT path=example.invalid", "UDP_RESULT rx_pps=nan", "UDP_RESULT rx_pps=inf",
                      "UDP_RESULT rx_pps=1 rx_pps=2", "UDP_RESULT rx_pps=-1"]:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                baseline.parse_records(line)
+
+    def test_parse_and_summarize_additional_workload_records(self):
+        records = baseline.parse_records(
+            "BENCH_RESULT path=connect_ip payload_bytes=64 rx_pps=10.5\n"
+            "H2_LOAD_RESULT connections=2 payload_bytes=64 rx_packets=100\n"
+            "H3_MIXED_RESULT tcp_connection=shared udp_rx_pps=300 tcp_mbps=400\n"
+            "H3_MIXED_RESULT tcp_connection=separate udp_rx_pps=301 tcp_mbps=402\n"
+            "HTTPS_DOWNLOAD_RESULT transport=http3 body_bytes=123 body_complete=true second_bytes=[23, 100]\n"
+        )
+        self.assertEqual([r["type"] for r in records], [
+            "BENCH_RESULT", "H2_LOAD_RESULT", "H3_MIXED_RESULT", "H3_MIXED_RESULT", "HTTPS_DOWNLOAD_RESULT"
+        ])
+        self.assertEqual(records[-1]["second_bytes"], [23, 100])
+        self.assertTrue(records[-1]["body_complete"])
+        aggregates = baseline.aggregate([{"case": "extra", "label": "candidate", "records": records}])
+        self.assertEqual(len(aggregates), 5)
+        self.assertEqual(aggregates[0]["path"], "connect_ip")
+        self.assertEqual(aggregates[3]["tcp_connection"], "separate")
+        self.assertEqual(aggregates[-1]["metrics"]["body_bytes"]["median"], 123)
+
+    def test_reject_invalid_extended_record_fields(self):
+        for line in [
+            'H3_MIXED_RESULT tcp_connection=example.invalid',
+            'HTTPS_DOWNLOAD_RESULT second_bytes=[0, -1]',
+            'HTTPS_DOWNLOAD_RESULT second_bytes=[true]',
+            'HTTPS_DOWNLOAD_RESULT second_bytes=["example.invalid"]',
+        ]:
             with self.subTest(line=line), self.assertRaises(ValueError):
                 baseline.parse_records(line)
 
@@ -98,6 +339,22 @@ class ReportingTests(unittest.TestCase):
         workloads = baseline.cases("congestion", "linux")
         self.assertTrue(all(c["transport"] == "http3" for c in workloads))
         self.assertEqual({c["mode"] for c in workloads}, {"udp", "tcp", "load"})
+
+    def test_auto_udp_buffer_tuning_requires_support_from_all_server_binaries(self):
+        modern = b"...udp_recv_buffer_size..."
+        legacy = b"...legacy..."
+        self.assertEqual(
+            baseline.resolve_udp_buffer_bytes(None, {"reference": modern, "candidate": modern}),
+            4 * 1024 * 1024,
+        )
+        self.assertEqual(
+            baseline.resolve_udp_buffer_bytes(None, {"reference": legacy, "candidate": modern}),
+            0,
+        )
+        self.assertEqual(
+            baseline.resolve_udp_buffer_bytes(2097152, {"reference": legacy, "candidate": modern}),
+            2097152,
+        )
 
 
 def resource_runs(mode="udp", candidate_cpu=2, candidate_work=1000, rounds=3):
@@ -310,6 +567,98 @@ class CpuEfficiencyTests(unittest.TestCase):
         runs = resource_runs()
         runs[-1]["records"][0]["cpu_secs"] = 20
         self.assert_cpu_status(runs, "inconclusive", "high_variability")
+
+    def test_paired_cpu_gate_accounts_for_shared_direct_and_mix_drift(self):
+        runs = resource_runs("udp", rounds=5)
+        for round_index, (direct_speed, small_pkts, cpu) in enumerate([
+            (1.0, 1000, 2.0), (0.55, 500, 1.5), (1.1, 1200, 2.2), (0.75, 800, 1.8), (0.95, 1000, 2.0)
+        ]):
+            for run in runs:
+                if run["round"] != round_index:
+                    continue
+                run["records"][0]["cpu_secs"] = cpu
+                for record in run["records"]:
+                    if record.get("path") == "direct":
+                        record["app_goodput_gbps"] = direct_speed
+                    if record.get("path") == "masque" and record.get("payload_bytes") == 64:
+                        record["rx_packets"] = small_pkts
+        range_results = self.comparisons(runs)
+        self.assertTrue(all(r["status"] == "inconclusive" for r in range_results))
+        self.assertIn("high_direct_control_variability", range_results[0]["inconclusive_reasons"])
+        self.assertIn("high_workload_mix_variability", range_results[0]["inconclusive_reasons"])
+
+        paired_results = [
+            c for c in baseline.compare_paired(runs, baseline.aggregate(runs), 10, 1)
+            if c["metric"].startswith("cpu_secs_per_")
+        ]
+        self.assertTrue(paired_results)
+        for result in paired_results:
+            self.assertEqual(result["status"], "unchanged", result)
+
+        # Transient direct outlier in 1 of 5 rounds still passes the paired CPU gate.
+        runs_with_transient = [
+            {**run, "records": [dict(record) for record in run["records"]]} for run in runs
+        ]
+        for record in runs_with_transient[-1]["records"]:
+            if record.get("path") == "direct":
+                record["app_goodput_gbps"] *= 0.6
+        transient_paired = [
+            c for c in baseline.compare_paired(runs_with_transient, baseline.aggregate(runs_with_transient), 10, 1)
+            if c["metric"].startswith("cpu_secs_per_")
+        ]
+        for result in transient_paired:
+            self.assertEqual(result["status"], "unchanged", result)
+            self.assertFalse(result["direct_baseline_drift"])
+
+        # Systematic paired direct drift across a majority of rounds blocks attribution.
+        for run in runs:
+            if run["label"] == "candidate" and run["round"] >= 2:
+                for record in run["records"]:
+                    if record.get("path") == "direct":
+                        record["app_goodput_gbps"] *= 0.6
+        systematic = [
+            c for c in baseline.compare_paired(runs, baseline.aggregate(runs), 10, 1)
+            if c["metric"].startswith("cpu_secs_per_")
+        ]
+        for result in systematic:
+            self.assertEqual(result["status"], "inconclusive", result)
+            self.assertTrue(result["direct_baseline_drift"])
+            self.assertIn("direct_control_drift", result["inconclusive_reasons"])
+
+    def test_sub_25us_loopback_direct_rtt_jitter_does_not_trigger_false_drift(self):
+        def latency_runs(before_us, after_us):
+            runs = []
+            for round_number in range(5):
+                for label, direct_rtt in (("reference", before_us), ("candidate", after_us)):
+                    runs.append({"round": round_number + 1, "case": "udp-h3", "label": label, "records": [
+                        {"type": "UDP_LATENCY_RESULT", "transport": "http3", "path": "masque",
+                         "payload_bytes": 64, "rtt_p95_us": 120.0, "rtt_p99_us": 150.0, "response_shortfall_pct": 0},
+                        {"type": "UDP_LATENCY_RESULT", "transport": "http3", "path": "direct",
+                         "payload_bytes": 64, "rtt_p95_us": direct_rtt, "rtt_p99_us": direct_rtt + 2.0,
+                         "response_shortfall_pct": 0},
+                    ]})
+            return runs
+
+        jitter = latency_runs(15.0, 19.0)  # +26.7%, +4 us (< 25 us floor)
+        for mode_results in (
+            baseline.compare(baseline.aggregate(jitter), 10, 1),
+            baseline.compare_paired(jitter, baseline.aggregate(jitter), 10, 1),
+        ):
+            self.assertTrue(mode_results)
+            for row in mode_results:
+                self.assertEqual(row["status"], "unchanged", row)
+                self.assertFalse(row["direct_baseline_drift"])
+
+        for before_us, after_us in ((15.0, 50.0), (1000.0, 1200.0)):
+            drifted = latency_runs(before_us, after_us)
+            for mode_results in (
+                baseline.compare(baseline.aggregate(drifted), 10, 1),
+                baseline.compare_paired(drifted, baseline.aggregate(drifted), 10, 1),
+            ):
+                for row in mode_results:
+                    self.assertEqual(row["status"], "inconclusive", row)
+                    self.assertTrue(row["direct_baseline_drift"])
+                    self.assertIn("direct_control_drift", row["inconclusive_reasons"])
 
 
 class ProcessAccountingTests(unittest.TestCase):

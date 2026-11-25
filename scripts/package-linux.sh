@@ -59,6 +59,21 @@ install -m 0755 "target/$TARGET/release/masque-server" \
     "$STAGING_ROOT/$ARCHIVE_NAME/bin/masque-server"
 install -m 0755 "target/$TARGET/release/masque-probe" \
     "$STAGING_ROOT/$ARCHIVE_NAME/bin/masque-probe"
+strip_tool="${STRIP:-}"
+if [ -z "$strip_tool" ]; then
+    if command -v llvm-strip >/dev/null 2>&1; then
+        strip_tool=llvm-strip
+    elif command -v "${TARGET_ARCH}-linux-gnu-strip" >/dev/null 2>&1; then
+        strip_tool="${TARGET_ARCH}-linux-gnu-strip"
+    elif command -v strip >/dev/null 2>&1; then
+        strip_tool="strip"
+    fi
+fi
+if [ -n "$strip_tool" ]; then
+    "$strip_tool" -S \
+        "$STAGING_ROOT/$ARCHIVE_NAME/bin/masque-server" \
+        "$STAGING_ROOT/$ARCHIVE_NAME/bin/masque-probe" 2>/dev/null || true
+fi
 install -m 0755 deploy/install.sh "$STAGING_ROOT/$ARCHIVE_NAME/install.sh"
 install -m 0755 deploy/masque-maintain \
     "$STAGING_ROOT/$ARCHIVE_NAME/maintenance/masque-maintain"

@@ -1,6 +1,11 @@
 //! HTTP/3 shard tunnels operations.
 
 use super::*;
+use crate::server::tun_dispatch::{IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses};
+use crate::server::udp_response::UdpDatagrams;
+use crate::tunnel::ip::IpTunnel;
+use crate::tunnel::tcp::{PendingTcpTunnel, TcpTunnel, spawn_tcp_connect};
+use crate::tunnel::udp::{UdpTunnel, spawn_udp_setup};
 
 impl Shard {
     /// Apply the tunnel setups a batch of CONNECT requests produced.
@@ -17,16 +22,15 @@ impl Shard {
             udp: pending_udp_setups,
             ip: pending_ip_setups,
         } = pending;
-        let Some(conn_id) = self.conn_by_index.get(&conn_idx).cloned() else {
-            return;
-        };
-        let Some(client) = self.connections.get_mut(&conn_id) else {
+        let Some(client) = self.connections.get_mut(&conn_idx) else {
             return;
         };
         let max_tunnels = self.config.server.max_tunnels_per_connection;
 
-        // A replacement CONNECT can share a packet with STOP_SENDING.
-        Self::reap_stopped_tunnels(&self.shared, client);
+        // A replacement CONNECT can share a packet with STOP_SENDING, or
+        // STOP_SENDING may have arrived in an earlier packet while cold auth was
+        // still in progress.
+        Self::reap_stopped_tunnels(&self.shared, client, true);
         for (stream_id, target) in pending_tcp_setups {
             if !client.pending_tcp_tunnels.contains_key(&stream_id) {
                 continue;
@@ -134,6 +138,7 @@ impl Shard {
                 stream_id,
                 conn_idx,
                 self.config.ip_proxy.tun_mtu,
+                self.index,
             );
         }
     }
@@ -145,56 +150,48 @@ impl Shard {
         stream_id: u64,
         conn_idx: u64,
         max_payload: usize,
+        shard: usize,
     ) {
         let mut tunnel = IpTunnel::new(stream_id);
 
-        // A client pinned to fixed addresses gets exactly those, and nothing
-        // from the pool: its tunnel interface is configured out of band with
-        // the same values, so an extra dynamic address would be advertised to a
-        // client that has no interface to receive it on.
-        let pinned = client
-            .identity
-            .as_ref()
-            .filter(|identity| identity.has_static_addresses());
-
-        let addresses = match pinned {
-            Some(identity) => match claim_static_addresses(shared, identity) {
-                Ok(addresses) => addresses,
-                Err(e) => {
-                    warn!(
-                        stream_id,
-                        client = %identity.name,
-                        %e,
-                        "cannot attach IP tunnel to this client's fixed addresses"
-                    );
-                    if let Some(h3) = &mut client.h3 {
-                        Self::send_error_response(
-                            h3,
-                            &mut client.quic,
-                            &mut client.pending_error_responses,
-                            stream_id,
-                            503,
-                        );
-                    }
-                    return;
-                }
-            },
-            None => allocate_pool_addresses(shared),
-        };
-
-        if addresses.is_empty() {
-            warn!(stream_id, "address pool exhausted for IP tunnel");
-            if let Some(h3) = &mut client.h3 {
-                Self::send_error_response(
-                    h3,
-                    &mut client.quic,
-                    &mut client.pending_error_responses,
+        let (addresses, pinned) = match lease_ip_addresses(shared, client.identity.as_deref()) {
+            Ok(leased) => leased,
+            Err(IpLeaseError::PinnedConflict(e)) => {
+                let name = client
+                    .identity
+                    .as_ref()
+                    .map_or("<unknown>", |identity| identity.name.as_str());
+                warn!(
                     stream_id,
-                    503,
+                    client = %name,
+                    %e,
+                    "cannot attach IP tunnel to this client's fixed addresses"
                 );
+                if let Some(h3) = &mut client.h3 {
+                    Self::send_error_response(
+                        h3,
+                        &mut client.quic,
+                        &mut client.pending_error_responses,
+                        stream_id,
+                        503,
+                    );
+                }
+                return;
             }
-            return;
-        }
+            Err(IpLeaseError::PoolExhausted) => {
+                warn!(stream_id, "address pool exhausted for IP tunnel");
+                if let Some(h3) = &mut client.h3 {
+                    Self::send_error_response(
+                        h3,
+                        &mut client.quic,
+                        &mut client.pending_error_responses,
+                        stream_id,
+                        503,
+                    );
+                }
+                return;
+            }
+        };
 
         for ip in &addresses {
             tunnel.assigned_addrs.push(*ip);
@@ -244,19 +241,21 @@ impl Shard {
         // stale predecessor. Inserting replaces the return route atomically;
         // remove_owned() prevents the predecessor's later cleanup from deleting
         // this newer route.
-        for ip in &addresses {
-            shared
+        {
+            let mut routes = shared
                 .routing_table
                 .write()
-                .expect("routing table poisoned")
-                .insert(
-                    *ip,
-                    TunnelOwner {
-                        conn_id: conn_idx,
-                        stream_id,
-                    },
-                );
-            info!(stream_id, addr = %ip, pinned = pinned.is_some(), "assigned address to IP tunnel");
+                .expect("routing table poisoned");
+            let owner = TunnelOwner {
+                conn_id: conn_idx,
+                stream_id,
+            };
+            for ip in &addresses {
+                routes.insert_target(*ip, crate::routing::RouteTarget::Http3 { owner, shard });
+            }
+        }
+        for ip in &addresses {
+            info!(stream_id, addr = %ip, pinned, "assigned address to IP tunnel");
         }
 
         // Control capsules use the same bounded, partial-write-aware queue as
@@ -285,12 +284,12 @@ impl Shard {
 
     pub(super) fn retry_ip_connect_responses(&mut self, dirty: &[u64]) {
         for index in dirty {
-            let Some(conn_id) = self.conn_by_index.get(index) else {
+            let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
-            let Some(client) = self.connections.get_mut(conn_id) else {
+            if client.pending_ip_responses.is_empty() {
                 continue;
-            };
+            }
             let streams: Vec<u64> = client.pending_ip_responses.keys().copied().collect();
             for stream_id in streams {
                 let started = client
@@ -303,6 +302,7 @@ impl Shard {
                     stream_id,
                     *index,
                     self.config.ip_proxy.tun_mtu,
+                    self.index,
                 );
                 if let Some(blocked_at) = client.pending_ip_responses.get_mut(&stream_id) {
                     *blocked_at = started;
@@ -421,10 +421,7 @@ impl Shard {
             stream_id,
             result,
         } = setup;
-        let Some(conn_id) = self.conn_by_index.get(&connection_index).cloned() else {
-            return;
-        };
-        let Some(client) = self.connections.get_mut(&conn_id) else {
+        let Some(client) = self.connections.get_mut(&connection_index) else {
             return;
         };
         let Some(mut pending) = client.pending_udp_tunnels.remove(&stream_id) else {
@@ -510,7 +507,7 @@ impl Shard {
                         .send(UdpResponse {
                             connection_index,
                             stream_id,
-                            datagrams: Ok(vec![header.encode(&buffer[..len])]),
+                            datagrams: Ok(UdpDatagrams::single(header.encode(&buffer[..len]))),
                         })
                         .await
                         .is_err()
@@ -532,13 +529,9 @@ impl Shard {
                     }
                 };
 
-                let datagrams: Vec<Vec<u8>> = batch
-                    .datagrams(received)
-                    .map(|payload| header.encode(payload))
-                    .collect();
-                if datagrams.is_empty() {
+                let Some(datagrams) = UdpDatagrams::from_batch(&batch, received, &header) else {
                     continue;
-                }
+                };
                 if response_tx
                     .send(UdpResponse {
                         connection_index,
@@ -579,12 +572,12 @@ impl Shard {
     pub(super) fn retry_udp_connect_responses(&mut self, dirty: &[u64]) {
         let mut ready = Vec::new();
         for index in dirty {
-            let Some(conn_id) = self.conn_by_index.get(index) else {
+            let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
-            let Some(client) = self.connections.get_mut(conn_id) else {
+            if client.pending_udp_tunnels.is_empty() {
                 continue;
-            };
+            }
             for (stream_id, pending) in &mut client.pending_udp_tunnels {
                 if let Some(prepared) = pending.prepared.take() {
                     ready.push(UdpSetupResult {
@@ -655,11 +648,7 @@ impl Shard {
                 ..
             } => (*connection_index, *stream_id),
         };
-
-        let Some(conn_id) = self.conn_by_index.get(&connection_index).cloned() else {
-            return;
-        };
-        let Some(client) = self.connections.get_mut(&conn_id) else {
+        let Some(client) = self.connections.get_mut(&connection_index) else {
             return;
         };
         // Every arm can change stream output, receive credit or completion,
@@ -792,10 +781,7 @@ impl Shard {
         const MAX_FRAMING_RETRIES: usize = 64;
         let mut framing_before = None;
         for attempt in 0..MAX_FRAMING_RETRIES {
-            let Some(conn_id) = self.conn_by_index.get(&index).cloned() else {
-                return;
-            };
-            let Some(client) = self.connections.get_mut(&conn_id) else {
+            let Some(client) = self.connections.get_mut(&index) else {
                 return;
             };
             client.tcp_read_resumes.remove(&stream_id);
@@ -827,7 +813,7 @@ impl Shard {
             if !needs_poll {
                 return;
             }
-            let Some(client) = self.connections.get_mut(&conn_id) else {
+            let Some(client) = self.connections.get_mut(&index) else {
                 return;
             };
             client.tcp_read_resumes.remove(&stream_id);
@@ -860,18 +846,20 @@ impl Shard {
     }
 
     pub(super) fn retry_tcp_request_bodies(&mut self, dirty: &[u64]) {
+        let mut streams = std::mem::take(&mut self.stream_work);
         for index in dirty {
-            let Some(conn_id) = self.conn_by_index.get(index) else {
+            let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
-            let Some(client) = self.connections.get_mut(conn_id) else {
+            if client.tcp_read_resumes.is_empty() {
                 continue;
-            };
-            let streams = std::mem::take(&mut client.tcp_read_resumes);
-            for stream_id in streams {
+            }
+            streams.extend(client.tcp_read_resumes.drain());
+            for stream_id in streams.drain(..) {
                 self.resume_tcp_request_body(*index, stream_id);
             }
         }
+        self.stream_work = streams;
     }
 
     /// Reap cancelled tunnels and retry TCP setup on dirty connections. A
@@ -879,13 +867,13 @@ impl Shard {
     pub(super) fn retry_tcp_connect_responses(&mut self, dirty: &[u64]) {
         let mut ready = Vec::new();
         for index in dirty {
-            let Some(conn_id) = self.conn_by_index.get(index) else {
+            let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
-            let Some(client) = self.connections.get_mut(conn_id) else {
+            Self::reap_stopped_tunnels(&self.shared, client, false);
+            if client.pending_tcp_tunnels.is_empty() {
                 continue;
-            };
-            Self::reap_stopped_tunnels(&self.shared, client);
+            }
             for (stream_id, pending) in &mut client.pending_tcp_tunnels {
                 if let Some(connected) = pending.connected.take() {
                     ready.push(TcpRelayEvent::ConnectResult {
@@ -908,10 +896,7 @@ impl Shard {
     /// so visiting just `dirty` cannot strand a pending response.
     pub(super) fn flush_tcp_responses(&mut self, dirty: &[u64]) {
         for index in dirty {
-            let Some(conn_id) = self.conn_by_index.get(index) else {
-                continue;
-            };
-            let Some(client) = self.connections.get_mut(conn_id) else {
+            let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
             if client.tcp_tunnels.is_empty() {
@@ -997,8 +982,17 @@ impl Shard {
 
     /// quiche handles STOP_SENDING without emitting an H3 event. Check active
     /// streams before admission and output even when the target has no data.
-    fn reap_stopped_tunnels(shared: &Shared, client: &mut ClientConnection) {
+    fn reap_stopped_tunnels(shared: &Shared, client: &mut ClientConnection, force: bool) {
         let quic = &mut client.quic;
+        let peer_packets = std::mem::take(&mut client.peer_packets_received);
+        if !force
+            && !peer_packets
+            && quic.local_error().is_none()
+            && !quic.is_draining()
+            && !quic.is_closed()
+        {
+            return;
+        }
         let resumes = &mut client.tcp_read_resumes;
         let mut keep_tcp = |stream_id: &u64, response_finished| {
             if !Self::reap_stopped_response(quic, *stream_id, response_finished) {
@@ -1007,27 +1001,33 @@ impl Shard {
             resumes.remove(stream_id);
             false
         };
-        client
-            .pending_tcp_tunnels
-            .retain(|id, _| keep_tcp(id, false));
-        client
-            .tcp_tunnels
-            .retain(|id, tunnel| keep_tcp(id, tunnel.response_finished));
+        if !client.pending_tcp_tunnels.is_empty() {
+            client
+                .pending_tcp_tunnels
+                .retain(|id, _| keep_tcp(id, false));
+        }
+        if !client.tcp_tunnels.is_empty() {
+            client
+                .tcp_tunnels
+                .retain(|id, tunnel| keep_tcp(id, tunnel.response_finished));
+        }
 
         // A native HTTP Datagram is independent of stream send credit, so it
         // would otherwise still be sent successfully on a cancelled response.
-        let stopped: Vec<_> = client
-            .udp_tunnels
-            .keys()
-            .chain(client.ip_tunnels.keys())
-            .copied()
-            .filter(|id| Self::reap_stopped_response(quic, *id, false))
-            .collect();
-        for stream_id in stopped {
-            if client.udp_tunnels.remove(&stream_id).is_some() {
-                client.remove_capsule_stream(stream_id);
-            } else {
-                Self::teardown_ip_tunnel(shared, client, stream_id, client.index);
+        if !client.udp_tunnels.is_empty() || !client.ip_tunnels.is_empty() {
+            let stopped: Vec<_> = client
+                .udp_tunnels
+                .keys()
+                .chain(client.ip_tunnels.keys())
+                .copied()
+                .filter(|id| Self::reap_stopped_response(quic, *id, false))
+                .collect();
+            for stream_id in stopped {
+                if client.udp_tunnels.remove(&stream_id).is_some() {
+                    client.remove_capsule_stream(stream_id);
+                } else {
+                    Self::teardown_ip_tunnel(shared, client, stream_id, client.index);
+                }
             }
         }
     }
@@ -1099,7 +1099,7 @@ mod udp_receive_tests {
         UdpResponse {
             connection_index: 7,
             stream_id: 4,
-            datagrams: Ok(vec![vec![0]]),
+            datagrams: Ok(UdpDatagrams::single(vec![0])),
         }
     }
 

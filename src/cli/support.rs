@@ -15,8 +15,9 @@ use anyhow::Context as _;
 use boring::x509::X509;
 use serde::Serialize;
 
-use crate::config::{ListenerTransport, ResolvedListener, ServerConfig};
-use crate::host;
+use masque::config::{ListenerTransport, ResolvedListener, ServerConfig};
+
+use super::host;
 
 #[derive(Debug, Serialize)]
 pub struct SupportBundle {
@@ -198,7 +199,7 @@ pub fn collect(
                     max_datagram_size: (listener.transport == ListenerTransport::Http3).then(
                         || listener.effective_quic_max_datagram_size(config.quic.max_datagram_size),
                     ),
-                    authentication: auth_label(&listener.auth),
+                    authentication: listener.auth.label(),
                     stealth: listener.auth.stealth_enabled(),
                     basic_user_count: basic_user_count(&listener.auth),
                 })
@@ -308,17 +309,7 @@ pub fn write(path: &Path, bundle: &SupportBundle) -> anyhow::Result<()> {
         .with_context(|| format!("failed to sync {}", path.display()))
 }
 
-fn auth_label(auth: &crate::config::AuthSection) -> &'static str {
-    if auth.client_cert_enabled() {
-        "client_cert"
-    } else if auth.basic_enabled() {
-        "basic"
-    } else {
-        "disabled"
-    }
-}
-
-fn basic_user_count(auth: &crate::config::AuthSection) -> usize {
+fn basic_user_count(auth: &masque::config::AuthSection) -> usize {
     if !auth.basic_enabled() {
         0
     } else if auth.users.is_empty() {
@@ -354,19 +345,9 @@ pub async fn print_status(
     );
     println!("reload evidence is historical; it does not prove later file changes were applied");
 
-    #[cfg(unix)]
-    let live = crate::runtime_status::read(status_socket).await;
-    #[cfg(not(unix))]
-    let live: anyhow::Result<crate::runtime_status::Snapshot> = {
-        let _ = status_socket;
-        Err(anyhow::anyhow!(
-            "local runtime status requires Unix sockets"
-        ))
-    };
-
-    let result = (|| -> anyhow::Result<()> {
+    let validated = (|| -> anyhow::Result<(ServerConfig, Vec<ResolvedListener>)> {
         let text = fs::read_to_string(path).context("cannot read configuration")?;
-        let mut cfg = crate::config::parse_toml(&text).context("cannot parse configuration")?;
+        let mut cfg = masque::config::parse_toml(&text).context("cannot parse configuration")?;
         if let Some(cert) = cert_override {
             cfg.tls.cert_path = cert.to_path_buf();
         }
@@ -379,41 +360,39 @@ pub async fn print_status(
             println!("certificate expiry: unavailable");
         }
         let listeners =
-            crate::server::validate_config(&cfg).context("configuration validation failed")?;
-        println!("configuration: valid (on disk; may differ from the running process)");
-        let comparison = live.and_then(|snapshot| {
-            snapshot.compare(
-                path,
-                &cfg,
-                crate::server::runtime_tls_fingerprints(&cfg.tls)?,
-            )
-        });
-        match comparison {
-            Ok(sections) => {
-                println!("loaded configuration: verified against a live process snapshot");
-                for (section, state) in sections {
-                    println!("  {section}: {state}");
-                }
-            }
-            Err(_) => println!(
-                "loaded configuration: unknown (no accessible matching runtime snapshot; use the same config, TLS overrides and status socket)"
-            ),
-        }
-
-        for listener in listeners {
-            println!(
-                "configured listener {} transport={} auth={}",
-                listener.listen_addr,
-                listener.transport.as_str(),
-                auth_label(&listener.auth)
-            );
-        }
-        Ok(())
+            masque::server::validate_config(&cfg).context("configuration validation failed")?;
+        Ok((cfg, listeners))
     })();
-    if result.is_err() {
-        println!("configuration: invalid or unavailable");
+    let (cfg, listeners) = match validated {
+        Ok(pair) => pair,
+        Err(error) => {
+            println!("configuration: invalid or unavailable");
+            return Err(error);
+        }
+    };
+    println!("configuration: valid (on disk; may differ from the running process)");
+    let comparison = masque::server::Server::compare_live_status(status_socket, path, &cfg).await;
+    match comparison {
+        Ok(sections) => {
+            println!("loaded configuration: verified against a live process snapshot");
+            for (section, state) in sections {
+                println!("  {section}: {state}");
+            }
+        }
+        Err(_) => println!(
+            "loaded configuration: unknown (no accessible matching runtime snapshot; use the same config, TLS overrides and status socket)"
+        ),
     }
-    result
+
+    for listener in listeners {
+        println!(
+            "configured listener {} transport={} auth={}",
+            listener.listen_addr,
+            listener.transport.as_str(),
+            listener.auth.label()
+        );
+    }
+    Ok(())
 }
 
 fn last_reload_result() -> Option<&'static str> {
@@ -521,13 +500,13 @@ fn systemd_summary() -> SystemdSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthMode, BasicUser, ListenerTransport};
+    use masque::config::{AuthMode, BasicUser, ListenerTransport};
 
     #[test]
     fn serialized_bundle_never_contains_credentials_or_roster_identity() {
         let mut config = ServerConfig::default();
         config.ip_proxy.enabled = false;
-        config.clients.push(crate::config::ClientEntry {
+        config.clients.push(masque::config::ClientEntry {
             name: "PRIVATE-CLIENT-LABEL".into(),
             public_key: "PRIVATE-PUBLIC-KEY".into(),
             ipv4: Some("10.89.0.99".into()),

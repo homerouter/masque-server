@@ -1,0 +1,16 @@
+[package]
+name = "masque-wire"
+version = "0.15.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Pure wire-format primitives for MASQUE HTTP datagrams, capsules, URIs, and IP headers"
+license = "MIT"
+repository = "https://github.com/zenith-ent/masque-server"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+ipnet = "2"

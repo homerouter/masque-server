@@ -204,7 +204,8 @@ fn blocked_ip_fin_drain_expires_despite_late_native_datagrams() {
     config.ip_proxy.ipv6_pool = "fd00:abcd::/126".into();
     config.ip_proxy.allow_targets = vec!["192.0.2.0/24".into()];
     config.ip_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_with_transport(
         peer,
         None,
@@ -300,7 +301,8 @@ fn ip_native_datagrams_stop_at_request_fin_while_control_reply_is_blocked() {
     let mut config = server_config(cert, key, ephemeral_addr(), vec![]);
     config.listeners[0].auth.enabled = false;
     packets::configure(&mut config);
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let target = UdpSocket::bind((packets::TARGET, 0)).unwrap();
     target.set_nonblocking(true).unwrap();
     let mut client = Client::connect_with_transport(
@@ -405,7 +407,8 @@ fn stop_sending_releases_connect_ip_address_before_replacement() {
     config.listeners[0].auth.enabled = false;
     config.ip_proxy.ipv4_pool = "10.89.0.0/30".into();
     config.ip_proxy.ipv6_pool.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_anonymous(peer).unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();

@@ -17,19 +17,6 @@ fn address_covers(wildcard: IpAddr, other: IpAddr) -> bool {
     }
 }
 
-/// Reduce an address to the one form two listeners can be compared in.
-///
-/// `::ffff:127.0.0.1` and `127.0.0.1` name the same interface, so comparing
-/// them as written lets a pair through that the kernel then refuses with
-/// `EADDRINUSE` — or worse, accepts under `SO_REUSEPORT`, leaving one listener
-/// shadowing traffic meant for the other's authentication mode.
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
-}
-
 /// Whether two socket addresses name the same interface after normalising an
 /// IPv4-mapped IPv6 spelling.
 ///
@@ -40,7 +27,7 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 /// targets. A zero link-local scope remains conservative because the kernel may
 /// resolve it to the same interface as an explicit one.
 fn same_canonical_address(a: SocketAddr, b: SocketAddr) -> bool {
-    let (canonical_a, canonical_b) = (canonical_ip(a.ip()), canonical_ip(b.ip()));
+    let (canonical_a, canonical_b) = (a.ip().to_canonical(), b.ip().to_canonical());
     if canonical_a != canonical_b {
         return false;
     }
@@ -85,7 +72,7 @@ pub(super) fn listen_address_conflict(a: SocketAddr, b: SocketAddr) -> Option<Ad
 
     // Canonical form, so an IPv4-mapped spelling cannot present itself as a
     // different address from the IPv4 one it resolves to.
-    let (canonical_a, canonical_b) = (canonical_ip(a.ip()), canonical_ip(b.ip()));
+    let (canonical_a, canonical_b) = (a.ip().to_canonical(), b.ip().to_canonical());
     if same_canonical_address(a, b) {
         return Some(AddressConflict::SameAddress);
     }

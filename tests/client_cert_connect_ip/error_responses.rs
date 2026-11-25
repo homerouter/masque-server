@@ -1,6 +1,6 @@
 use super::*;
 
-fn error_server(mut config: ServerConfig) -> (TempDir, SocketAddr, Option<SocketAddr>) {
+fn error_server(mut config: ServerConfig) -> (TestEnv, SocketAddr, Option<SocketAddr>) {
     let dir = TempDir::new("error-response-credit");
     let key = p256_key();
     let (cert, key) = write_pem(
@@ -17,15 +17,24 @@ fn error_server(mut config: ServerConfig) -> (TempDir, SocketAddr, Option<Socket
     config.tcp_proxy.deny_targets.clear();
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
-    let (peers, metrics) = spawn_server_with_observability(config);
-    (dir, peers[0], metrics)
+    let server = spawn_server_with_observability(config);
+    let peer = server.addr();
+    let metrics = server.observability();
+    (
+        TestEnv {
+            _server: server,
+            _dir: dir,
+        },
+        peer,
+        metrics,
+    )
 }
 
 fn error_client(
     config: ServerConfig,
     stream_window: u64,
     connection_window: u64,
-) -> (TempDir, Client) {
+) -> (TestEnv, Client) {
     let (dir, peer, _) = error_server(config);
     let mut client = Client::connect_with_windows(
         peer,

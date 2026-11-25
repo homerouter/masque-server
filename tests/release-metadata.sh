@@ -10,6 +10,8 @@ die() {
 
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/masque-release-metadata.XXXXXX")
 MANIFEST=$TEST_TMP/Cargo.toml
+PROBE_MANIFEST=$TEST_TMP/probe-Cargo.toml
+OPS_VERSION=$TEST_TMP/OPS_VERSION
 LOCKFILE=$TEST_TMP/Cargo.lock
 CHANGELOG=$TEST_TMP/CHANGELOG.md
 VALIDATOR=$PWD/scripts/validate-release.sh
@@ -32,6 +34,19 @@ version = "$version"
 EOF
 }
 
+write_probe_manifest() {
+    version=$1
+    cat >"$PROBE_MANIFEST" <<EOF
+[package]
+name = "masque-probe"
+version = "$version"
+EOF
+}
+
+write_ops_version() {
+    printf '%s\n' "$1" >"$OPS_VERSION"
+}
+
 write_lockfile() {
     version=$1
     cat >"$LOCKFILE" <<EOF
@@ -39,6 +54,10 @@ version = 4
 
 [[package]]
 name = "masque-server"
+version = "$version"
+
+[[package]]
+name = "masque-probe"
 version = "$version"
 EOF
 }
@@ -61,6 +80,8 @@ EOF
 
 validate() {
     MASQUE_RELEASE_MANIFEST=$MANIFEST \
+        MASQUE_RELEASE_PROBE_MANIFEST=$PROBE_MANIFEST \
+        MASQUE_RELEASE_OPS_VERSION=$OPS_VERSION \
         MASQUE_RELEASE_LOCK=$LOCKFILE \
         MASQUE_RELEASE_CHANGELOG=$CHANGELOG \
         "$VALIDATOR" "$1"
@@ -75,6 +96,8 @@ expect_failure() {
 }
 
 write_manifest 0.5.1
+write_probe_manifest 0.5.1
+write_ops_version 0.5.1
 write_lockfile 0.5.1
 write_changelog 0.5.1 2026-08-21
 validate v0.5.1 >/dev/null || die "matching release metadata was rejected"
@@ -84,6 +107,14 @@ expect_failure "mismatched tag" validate v0.5.0
 write_manifest 0.5.2
 expect_failure "mismatched manifest" validate v0.5.1
 write_manifest 0.5.1
+
+write_probe_manifest 0.5.2
+expect_failure "mismatched probe manifest" validate v0.5.1
+write_probe_manifest 0.5.1
+
+write_ops_version 0.5.2
+expect_failure "mismatched ops version" validate v0.5.1
+write_ops_version 0.5.1
 
 write_lockfile 0.5.0
 expect_failure "mismatched lockfile" validate v0.5.1

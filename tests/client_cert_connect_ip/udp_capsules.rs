@@ -54,11 +54,11 @@ fn send_fragment(client: &mut Client, stream: u64, mut bytes: &[u8]) {
     }
 }
 
-fn fixture() -> (TempDir, Client, UdpSocket) {
+fn fixture() -> (TestEnv, Client, UdpSocket) {
     fixture_with_transport(false)
 }
 
-fn fixture_with_transport(native_datagrams: bool) -> (TempDir, Client, UdpSocket) {
+fn fixture_with_transport(native_datagrams: bool) -> (TestEnv, Client, UdpSocket) {
     let dir = TempDir::new("h3-udp-unknown-capsules");
     let key = p256_key();
     let (cert, key_path) = write_pem(
@@ -80,7 +80,8 @@ fn fixture_with_transport(native_datagrams: bool) -> (TempDir, Client, UdpSocket
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
     config.quic.initial_max_stream_data = 4096;
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let target = UdpSocket::bind(ephemeral_addr()).unwrap();
     target.set_nonblocking(true).unwrap();
     let mut client = Client::connect_with_transport(
@@ -95,7 +96,14 @@ fn fixture_with_transport(native_datagrams: bool) -> (TempDir, Client, UdpSocket
     .unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();
-    (dir, client, target)
+    (
+        TestEnv {
+            _server: server,
+            _dir: dir,
+        },
+        client,
+        target,
+    )
 }
 
 fn assert_echo(client: &mut Client, target: &UdpSocket, stream: u64, payload: &[u8]) {

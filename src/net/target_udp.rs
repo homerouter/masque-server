@@ -153,11 +153,11 @@ pub fn is_udp_gso_error(error: &std::io::Error) -> bool {
 
 /// Reusable storage for one batched read from a target socket.
 pub struct TargetRecvBatch {
-    buffers: Vec<Vec<u8>>,
-    lengths: Vec<usize>,
+    storage: Vec<u8>,
+    lengths: [usize; TARGET_BATCH_SIZE],
     max_datagram_size: usize,
     #[cfg(target_os = "linux")]
-    truncated: Vec<bool>,
+    truncated: [bool; TARGET_BATCH_SIZE],
 }
 
 impl TargetRecvBatch {
@@ -169,22 +169,36 @@ impl TargetRecvBatch {
     /// does not expose `MSG_TRUNC`.
     pub fn new(max_datagram_size: usize) -> Self {
         let max_datagram_size = max_datagram_size.max(1);
-        let buffer_size = max_datagram_size.saturating_add(1);
+        let slot_stride = ((max_datagram_size + 1) + 63) & !63;
         Self {
-            buffers: vec![vec![0; buffer_size]; TARGET_BATCH_SIZE],
-            lengths: vec![0; TARGET_BATCH_SIZE],
+            storage: vec![0; slot_stride * TARGET_BATCH_SIZE],
+            lengths: [0; TARGET_BATCH_SIZE],
             max_datagram_size,
             #[cfg(target_os = "linux")]
-            truncated: vec![false; TARGET_BATCH_SIZE],
+            truncated: [false; TARGET_BATCH_SIZE],
         }
     }
 
     /// The datagrams from the last read, oversized ones already dropped.
     pub fn datagrams(&self, count: usize) -> impl Iterator<Item = &[u8]> {
         let count = count.min(TARGET_BATCH_SIZE);
+        let slot_stride = self.slot_stride();
         (0..count)
             .filter(move |index| self.is_deliverable(*index))
-            .map(move |index| &self.buffers[index][..self.lengths[index]])
+            .map(move |index| {
+                let start = index * slot_stride;
+                &self.storage[start..start + self.lengths[index]]
+            })
+    }
+
+    #[inline]
+    fn recv_capacity(&self) -> usize {
+        self.max_datagram_size + 1
+    }
+
+    #[inline]
+    fn slot_stride(&self) -> usize {
+        (self.recv_capacity() + 63) & !63
     }
 
     /// Whether this slot can be forwarded to the client.
@@ -210,7 +224,8 @@ impl TargetRecvBatch {
     /// First buffer, for the portable single-datagram path.
     #[cfg(any(not(target_os = "linux"), test))]
     pub fn first_mut(&mut self) -> &mut [u8] {
-        &mut self.buffers[0]
+        let end = self.recv_capacity();
+        &mut self.storage[..end]
     }
 
     #[cfg(any(not(target_os = "linux"), test))]
@@ -238,12 +253,14 @@ pub fn recv_mmsg(fd: std::os::fd::RawFd, batch: &mut TargetRecvBatch) -> std::io
     // SAFETY: See above; every submitted header is filled in below.
     let mut headers: [libc::mmsghdr; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
 
-    for index in 0..TARGET_BATCH_SIZE {
+    let recv_capacity = batch.recv_capacity();
+    let slot_stride = batch.slot_stride();
+    for (index, slot) in batch.storage.chunks_exact_mut(slot_stride).enumerate() {
         batch.lengths[index] = 0;
         batch.truncated[index] = false;
         iovecs[index] = libc::iovec {
-            iov_base: batch.buffers[index].as_mut_ptr().cast::<c_void>(),
-            iov_len: batch.buffers[index].len(),
+            iov_base: slot.as_mut_ptr().cast::<c_void>(),
+            iov_len: recv_capacity,
         };
         let header = &mut headers[index].msg_hdr;
         header.msg_iov = &mut iovecs[index];
@@ -270,7 +287,7 @@ pub fn recv_mmsg(fd: std::os::fd::RawFd, batch: &mut TargetRecvBatch) -> std::io
 
     let received = (result as usize).min(TARGET_BATCH_SIZE);
     for (index, header) in headers.iter().take(received).enumerate() {
-        batch.lengths[index] = (header.msg_len as usize).min(batch.buffers[index].len());
+        batch.lengths[index] = (header.msg_len as usize).min(recv_capacity);
         batch.truncated[index] = header.msg_hdr.msg_flags & libc::MSG_TRUNC != 0;
     }
     Ok(received)

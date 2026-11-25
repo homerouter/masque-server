@@ -11,14 +11,12 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use boring::asn1::Asn1Time;
-use boring::bn::BigNum;
-use boring::ec::{EcGroup, EcKey};
-use boring::hash::MessageDigest;
-use boring::nid::Nid;
 use boring::pkey::{PKey, Private};
-use boring::x509::{X509, X509Builder, X509NameBuilder};
+use boring::x509::X509;
 use quiche::h3::NameValue as _;
+
+#[path = "support/mod.rs"]
+mod support;
 
 use masque::capsule::decoder::{CapsuleDecoder, DecodeError};
 use masque::capsule::{CapsuleFrame, IpAddress};
@@ -88,38 +86,17 @@ const SERVER_CONN_ID_LEN: usize = 16;
 // ── Key and certificate material ─────────────────────────────────────
 
 fn p256_key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    support::p256_key()
 }
 
 fn public_key_b64(key: &PKey<Private>) -> String {
-    STANDARD.encode(key.public_key_to_der().unwrap())
+    support::public_key_b64(key)
 }
 
 /// A self-signed certificate. `subject` empty reproduces what these clients
 /// present: no distinguished name at all, so only the key identifies them.
 fn self_signed(key: &PKey<Private>, subject: Option<&str>) -> X509 {
-    let mut builder = X509Builder::new().unwrap();
-    builder.set_version(2).unwrap();
-    builder
-        .set_serial_number(&BigNum::from_u32(0).unwrap().to_asn1_integer().unwrap())
-        .unwrap();
-    if let Some(cn) = subject {
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", cn).unwrap();
-        let name = name.build();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-    }
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    builder.set_pubkey(key).unwrap();
-    builder.sign(key, MessageDigest::sha256()).unwrap();
-    builder.build()
+    support::self_signed_cert(key, subject, 0)
 }
 
 /// Write a key pair out as the PEM files quiche loads.
@@ -137,28 +114,21 @@ fn write_pem(dir: &Path, stem: &str, key: &PKey<Private>, cert: &X509) -> (PathB
 }
 
 /// A scratch directory removed when the test ends.
-struct TempDir(PathBuf);
+struct TempDir(support::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "masque-it-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(support::TempDir::new(&format!("masque-it-{tag}")))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
-    }
+struct TestEnv {
+    _server: RunningServer,
+    _dir: TempDir,
 }
 
 // ── Server under test ────────────────────────────────────────────────
@@ -194,22 +164,48 @@ fn server_config(
     config
 }
 
-/// Run a server on its own runtime thread and return the addresses it bound.
-///
-/// The thread is detached: the runtime is dropped when the process exits, and
-/// the OS reclaims the ports.
-///
-/// Waiting for the real addresses rather than sleeping is what makes a
-/// `127.0.0.1:0` listener usable: the port is never held by anything but the
-/// server, so no parallel test can take it in between, and a caller cannot
-/// start talking to a socket that is not up yet.
-fn spawn_server(config: ServerConfig) -> Vec<SocketAddr> {
-    spawn_server_with_observability(config).0
+#[must_use]
+struct RunningServer {
+    addrs: Vec<SocketAddr>,
+    observability: Option<SocketAddr>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
-fn spawn_server_with_observability(config: ServerConfig) -> (Vec<SocketAddr>, Option<SocketAddr>) {
+impl RunningServer {
+    fn addr(&self) -> SocketAddr {
+        self.addrs[0]
+    }
+
+    fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    fn observability(&self) -> Option<SocketAddr> {
+        self.observability
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Run a server on its own runtime thread and stop it cleanly when dropped.
+fn spawn_server(config: ServerConfig) -> RunningServer {
+    spawn_server_with_observability(config)
+}
+
+fn spawn_server_with_observability(config: ServerConfig) -> RunningServer {
     let (bound_tx, bound_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
         let mut builder = if config.listeners.iter().any(|listener| listener.shards > 1) {
             let mut builder = tokio::runtime::Builder::new_multi_thread();
             builder.worker_threads(4);
@@ -221,19 +217,31 @@ fn spawn_server_with_observability(config: ServerConfig) -> (Vec<SocketAddr>, Op
         runtime.block_on(async move {
             match Server::bind(config).await {
                 Ok(mut server) => {
-                    // A failed send means the test gave up; run anyway and let
-                    // the detached thread die with the process.
-                    let _ = bound_tx.send((server.listen_addrs(), server.observability_addr()));
-                    let _ = server.run().await;
+                    if bound_tx
+                        .send((server.listen_addrs(), server.observability_addr()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = server.run() => {}
+                        _ = stop_rx => {}
+                    }
                 }
                 Err(e) => panic!("server failed to bind: {e:#}"),
             }
         });
     });
 
-    bound_rx
+    let (addrs, observability) = bound_rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("server did not report its listen addresses")
+        .expect("server did not report its listen addresses");
+    RunningServer {
+        addrs,
+        observability,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    }
 }
 
 fn scrape_metrics(addr: SocketAddr) -> String {
@@ -401,8 +409,7 @@ impl Client {
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let local = socket.local_addr()?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut scid)
-            .map_err(|_| anyhow::anyhow!("RNG failed"))?;
+        boring::rand::rand_bytes(&mut scid).map_err(|_| anyhow::anyhow!("RNG failed"))?;
 
         let mut quic = quiche::connect(
             Some(server_name),
@@ -473,8 +480,7 @@ impl Client {
     fn publish_spare_connection_id(&mut self) -> anyhow::Result<()> {
         while self.quic.scids_left() > 0 {
             let mut random = [0u8; CLIENT_CONN_ID_LEN + 16];
-            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
-                .map_err(|_| anyhow::anyhow!("RNG failed"))?;
+            boring::rand::rand_bytes(&mut random).map_err(|_| anyhow::anyhow!("RNG failed"))?;
             let id = quiche::ConnectionId::from_ref(&random[..CLIENT_CONN_ID_LEN]);
             let reset_token = u128::from_be_bytes(
                 random[CLIENT_CONN_ID_LEN..]
@@ -755,6 +761,7 @@ impl Client {
 
 /// A running server plus everything a client needs to reach it.
 struct Fixture {
+    _server: RunningServer,
     _dir: TempDir,
     peer: SocketAddr,
     client_cert: PathBuf,
@@ -809,9 +816,11 @@ fn fixture_with_retry_and_shards(tag: &str, retry_mode: QuicRetryMode, shards: u
     );
     config.quic.retry_mode = retry_mode;
     config.listeners[0].shards = shards;
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
 
     Fixture {
+        _server: server,
         _dir: dir,
         peer,
         client_cert,
@@ -832,6 +841,7 @@ const BASIC_PASSWORD: &str = "correct horse battery staple";
 
 /// A server running both authentication modes at once, on two ports.
 struct DualFixture {
+    _server: RunningServer,
     _dir: TempDir,
     basic_peer: SocketAddr,
     cert_peer: SocketAddr,
@@ -921,13 +931,17 @@ fn dual_fixture_with_stealth(tag: &str, stealth: bool) -> DualFixture {
     }];
 
     // One shard each, in configuration order.
-    let bound = spawn_server(config);
+    let server = spawn_server(config);
+    let bound = server.addrs();
     assert_eq!(bound.len(), 2, "one shard per listener");
+    let basic_peer = bound[0];
+    let cert_peer = bound[1];
 
     DualFixture {
+        _server: server,
         _dir: dir,
-        basic_peer: bound[0],
-        cert_peer: bound[1],
+        basic_peer,
+        cert_peer,
         client_cert,
         client_key: client_key_path,
         credentials: format!(
@@ -968,9 +982,10 @@ fn server_config_file(cert: &Path, key: &Path, clients: &[(&str, &str)]) -> Stri
 /// Separate from [`spawn_server`] because these tests need the `SIGHUP` handler,
 /// which `run` installs after `bind` returns — so the caller still has to give
 /// it a moment before raising one.
-fn spawn_reloadable_server(config: ServerConfig, reload_path: PathBuf) -> Vec<SocketAddr> {
+fn spawn_reloadable_server(config: ServerConfig, reload_path: PathBuf) -> RunningServer {
     let (bound_tx, bound_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -979,18 +994,28 @@ fn spawn_reloadable_server(config: ServerConfig, reload_path: PathBuf) -> Vec<So
             let mut server = Server::bind_with_reload(config, Some(reload_path))
                 .await
                 .expect("server failed to bind");
-            let _ = bound_tx.send(server.listen_addrs());
-            let _ = server.run().await;
+            if bound_tx.send(server.listen_addrs()).is_err() {
+                return;
+            }
+            tokio::select! {
+                _ = server.run() => {}
+                _ = stop_rx => {}
+            }
         });
     });
 
-    let bound = bound_rx
+    let addrs = bound_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("server did not report its listen addresses");
     // Bound is not the same as ready to reload: `run` installs the SIGHUP
     // handler, and a signal raised before that would be the default action.
     std::thread::sleep(Duration::from_millis(600));
-    bound
+    RunningServer {
+        addrs,
+        observability: None,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    }
 }
 
 /// Ask this process to reload, the way an operator would.
@@ -1023,7 +1048,8 @@ fn warm_basic_cache_is_revoked_on_an_established_http3_connection() {
     let original = render("old-secret");
     std::fs::write(&config_path, &original).unwrap();
     let config: ServerConfig = toml::from_str(&original).unwrap();
-    let peer = spawn_reloadable_server(config, config_path.clone())[0];
+    let server = spawn_reloadable_server(config, config_path.clone());
+    let peer = server.addr();
     let mut client = Client::connect_anonymous(peer).unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();
@@ -1137,7 +1163,8 @@ fn ephemeral_multi_shard_listeners_share_only_their_own_port() {
         },
     ];
 
-    let bound = spawn_server(config);
+    let server = spawn_server(config);
+    let bound = server.addrs();
     assert_eq!(bound.len(), 4);
     assert_ne!(bound[0].port(), 0);
     assert_eq!(
@@ -1202,7 +1229,8 @@ fn revoked_client_is_disconnected_on_reload_while_others_keep_running() {
 
     let config =
         masque::config::parse_toml(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    let peer = spawn_reloadable_server(config, config_path.clone())[0];
+    let server = spawn_reloadable_server(config, config_path.clone());
+    let peer = server.addr();
 
     let mut doomed = Client::connect(peer, &doomed_cert, &doomed_key_path).unwrap();
     doomed.handshake(Duration::from_secs(5)).unwrap();
@@ -1282,7 +1310,8 @@ fn a_broken_reload_keeps_the_previous_roster() {
     std::fs::write(&config_path, &good).unwrap();
 
     let config = masque::config::parse_toml(&good).unwrap();
-    let peer = spawn_reloadable_server(config, config_path.clone())[0];
+    let server = spawn_reloadable_server(config, config_path.clone());
+    let peer = server.addr();
 
     let mut client = Client::connect(peer, &client_cert, &client_key_path).unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
@@ -1348,7 +1377,8 @@ fn http3_tls_identity_reloads_without_dropping_existing_connections() {
     );
     std::fs::write(&config_path, &config_text).unwrap();
     let config = masque::config::parse_toml(&config_text).unwrap();
-    let peer = spawn_reloadable_server(config, config_path)[0];
+    let server = spawn_reloadable_server(config, config_path);
+    let peer = server.addr();
 
     let mut established = Client::connect(peer, &client_cert, &client_key_path).unwrap();
     established.handshake(Duration::from_secs(5)).unwrap();
@@ -1595,7 +1625,8 @@ fn blocked_responses_resume_after_connection_credit_is_replenished() {
     config.tcp_proxy.deny_targets.clear();
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_with_windows(
         peer,
         None,
@@ -1739,7 +1770,8 @@ fn blocked_tcp_connect_response_keeps_target_until_client_reset() {
     config.ip_proxy.enabled = false;
     config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.tcp_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     // One byte of per-stream response credit cannot fit an HTTP/3 HEADERS
     // frame. QUIC control streams have independent credit and still work.
     let mut client = Client::connect_with_transport(
@@ -1847,7 +1879,8 @@ fn local_target_aliases_cannot_bypass_tcp_or_udp_policy_over_http3() {
         deny_targets: vec!["::ffff:127.0.0.0/104".into()],
         ..Default::default()
     });
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_anonymous(peer).unwrap();
     client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();
@@ -2097,7 +2130,8 @@ fn http3_udp_capsules_handle_early_fragmented_data_and_small_response_windows() 
     config.ip_proxy.enabled = false;
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     // No QUIC DATAGRAM capability, and only 64 bytes of initial response
     // credit: every 4 KiB response must survive partial HTTP/3 DATA writes.
     let mut client = Client::connect_with_transport(
@@ -2757,9 +2791,9 @@ fn concurrent_initial_copies_reach_only_one_shard_owner() {
     config.quic.retry_mode = QuicRetryMode::Off;
     config.ip_proxy.enabled = false;
     config.observability.listen_addr = Some(ephemeral_addr());
-    let (listeners, observability) = spawn_server_with_observability(config);
-    let peer = listeners[0];
-    let observability = observability.unwrap();
+    let server = spawn_server_with_observability(config);
+    let peer = server.addr();
+    let observability = server.observability().unwrap();
 
     for expected in 1..=8 {
         let mut client = Client::connect_anonymous(peer).unwrap();
@@ -2837,10 +2871,13 @@ fn migrated_connections_stay_on_reuseport_owner() {
     );
     config.listeners[0].shards = 4;
     config.observability.listen_addr = Some(ephemeral_addr());
-    let (listeners, observability) = spawn_server_with_observability(config);
+    let server = spawn_server_with_observability(config);
+    let listeners = server.addrs();
     assert_eq!(listeners.len(), 4);
     let peer = listeners[0];
-    let observability = observability.expect("metrics listener must be bound");
+    let observability = server
+        .observability()
+        .expect("metrics listener must be bound");
 
     for _ in 0..8 {
         let mut client = Client::connect(peer, &client_cert, &client_key_path).unwrap();
@@ -2909,7 +2946,8 @@ fn migration_to_a_full_source_is_closed() {
         }],
     );
     config.server.max_connections_per_ip = 1;
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
 
     let occupied_source = "127.0.0.2".parse().unwrap();
     let mut occupied =
@@ -3039,7 +3077,8 @@ fn exhausted_address_pool_returns_503_instead_of_an_early_200() {
     // network=.0, TUN gateway=.1, and the sole client address=.2.
     config.ip_proxy.ipv4_pool = "10.89.0.0/30".into();
     config.ip_proxy.ipv6_pool.clear();
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
 
     let mut first = Client::connect(peer, &first_cert, &first_key_path).unwrap();
     first.handshake(Duration::from_secs(5)).unwrap();
@@ -3134,7 +3173,7 @@ fn client_without_a_certificate_is_refused() {
     config.set_initial_max_streams_bidi(16);
 
     let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut scid).unwrap();
+    boring::rand::rand_bytes(&mut scid).unwrap();
     let quic = quiche::connect(
         Some("masque.example"),
         &quiche::ConnectionId::from_ref(&scid),
@@ -3353,8 +3392,9 @@ fn all_basic_rejections_are_counted_once() {
     config.listeners[0].auth.password_hash =
         masque::auth::hash_password(b"audit-test-secret").unwrap();
     config.observability.listen_addr = Some(ephemeral_addr());
-    let (listeners, metrics) = spawn_server_with_observability(config);
-    let metrics = metrics.unwrap();
+    let server = spawn_server_with_observability(config);
+    let listeners = server.addrs();
+    let metrics = server.observability().unwrap();
     let failures = || {
         let mut stream =
             std::net::TcpStream::connect_timeout(&metrics, Duration::from_secs(2)).unwrap();
@@ -3458,7 +3498,8 @@ fn ech_http3_connect_ip_with_current_and_previous_keys_and_client_certificate() 
         key_file: active,
         previous_key_files: vec![previous],
     });
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
 
     for list in [&current_list, &previous_list] {
         let mut tls = SslContextBuilder::new(SslMethod::tls()).unwrap();

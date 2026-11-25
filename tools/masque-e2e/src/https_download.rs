@@ -98,7 +98,7 @@ pub(crate) fn run(server: &str, url: &str) -> Result<()> {
     } else {
         authority.to_string()
     };
-    let target = masque::uri::parse_connect_authority(&connect_authority)
+    let target = masque_wire::uri::parse_connect_authority(&connect_authority)
         .context("invalid benchmark HTTPS authority")?;
     let path = uri
         .path_and_query()

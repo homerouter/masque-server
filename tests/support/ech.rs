@@ -42,11 +42,9 @@ pub fn write_bundle(path: &Path, id: u8) -> Vec<u8> {
     let mut der = vec![
         0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x6e, 4, 0x22, 4, 0x20,
     ];
-    der.extend_from_slice(
-        &ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
-            .unwrap()
-            .expose(),
-    );
+    let mut secret = [0u8; 32];
+    boring::rand::rand_bytes(&mut secret).unwrap();
+    der.extend_from_slice(&secret);
     let key = PKey::private_key_from_pkcs8(&der).unwrap();
     let mut public = [0; 32];
     key.raw_public_key(&mut public).unwrap();

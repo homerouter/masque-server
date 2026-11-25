@@ -3,9 +3,15 @@
 // Maps client-assigned IP addresses to (connection_id, stream_id) so that
 // inbound packets from the TUN device can be forwarded to the correct tunnel.
 
+use std::collections::hash_map::Entry;
 use std::net::IpAddr;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use tokio::sync::mpsc;
 
 use crate::fxhash::FxHashMap;
+use crate::metrics::ShardMetrics;
 
 /// Identifies a specific tunnel within a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,12 +22,37 @@ pub struct TunnelOwner {
     pub stream_id: u64,
 }
 
+#[derive(Clone)]
+pub(crate) enum RouteTarget {
+    Http3 {
+        owner: TunnelOwner,
+        shard: usize,
+    },
+    Http2 {
+        owner: TunnelOwner,
+        route: Arc<Http2TunRoute>,
+    },
+}
+
+impl RouteTarget {
+    fn owner(&self) -> &TunnelOwner {
+        match self {
+            Self::Http3 { owner, .. } | Self::Http2 { owner, .. } => owner,
+        }
+    }
+}
+
+pub(crate) struct Http2TunRoute {
+    pub(crate) sender: mpsc::Sender<Bytes>,
+    pub(crate) metrics: Arc<ShardMetrics>,
+}
+
 /// Maps client-assigned IP addresses to tunnel owners.
 ///
 /// Used by the TUN reader to route inbound packets to the correct HTTP
 /// connection and stream.
 pub struct RoutingTable {
-    entries: FxHashMap<IpAddr, TunnelOwner>,
+    entries: FxHashMap<IpAddr, RouteTarget>,
 }
 
 impl RoutingTable {
@@ -34,17 +65,27 @@ impl RoutingTable {
     /// Insert a route for an address. Returns the previous owner if the address
     /// was already routed.
     pub fn insert(&mut self, addr: IpAddr, owner: TunnelOwner) -> Option<TunnelOwner> {
-        self.entries.insert(addr, owner)
+        self.entries
+            .insert(addr, RouteTarget::Http3 { owner, shard: 0 })
+            .map(|entry| *entry.owner())
+    }
+
+    pub(crate) fn insert_target(&mut self, addr: IpAddr, target: RouteTarget) {
+        self.entries.insert(addr, target);
     }
 
     /// Look up the tunnel owner for a destination IP.
     pub fn lookup(&self, addr: &IpAddr) -> Option<&TunnelOwner> {
+        self.target(addr).map(RouteTarget::owner)
+    }
+
+    pub(crate) fn target(&self, addr: &IpAddr) -> Option<&RouteTarget> {
         self.entries.get(addr)
     }
 
     /// Remove a single route. Returns the removed owner if present.
     pub fn remove(&mut self, addr: &IpAddr) -> Option<TunnelOwner> {
-        self.entries.remove(addr)
+        self.entries.remove(addr).map(|entry| *entry.owner())
     }
 
     /// Remove the routes for `addrs`, but only where the current owner matches
@@ -56,8 +97,10 @@ impl RoutingTable {
     /// teardown from evicting a route that has since been reassigned.
     pub fn remove_owned(&mut self, addrs: &[IpAddr], owner: &TunnelOwner) {
         for addr in addrs {
-            if self.entries.get(addr) == Some(owner) {
-                self.entries.remove(addr);
+            if let Entry::Occupied(entry) = self.entries.entry(*addr)
+                && entry.get().owner() == owner
+            {
+                entry.remove();
             }
         }
     }
@@ -70,7 +113,7 @@ impl RoutingTable {
     pub fn remove_by_owner(&mut self, owner: &TunnelOwner) -> Vec<IpAddr> {
         let mut removed = Vec::new();
         self.entries.retain(|addr, o| {
-            if o == owner {
+            if o.owner() == owner {
                 removed.push(*addr);
                 false
             } else {
@@ -85,7 +128,7 @@ impl RoutingTable {
     pub fn remove_by_connection(&mut self, conn_id: u64) -> Vec<IpAddr> {
         let mut removed = Vec::new();
         self.entries.retain(|addr, o| {
-            if o.conn_id == conn_id {
+            if o.owner().conn_id == conn_id {
                 removed.push(*addr);
                 false
             } else {

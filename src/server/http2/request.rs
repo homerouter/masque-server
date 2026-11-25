@@ -4,6 +4,7 @@ use http::header::{HeaderName, HeaderValue};
 use http::{Request, StatusCode};
 
 use super::super::request::{ConnectRequest, classify_connect_request, prepare_connect_ip};
+use super::super::request_headers::accepts_resource_authorization;
 use super::ip::IpCapsuleMode;
 use crate::config::ServerConfig;
 use crate::uri::{self, TcpTarget, UdpTarget};
@@ -27,7 +28,12 @@ pub(super) struct RecognizedRequest {
 
 impl RecognizedRequest {
     pub(super) fn accepts_authorization(&self) -> bool {
-        matches!(self.connect, ConnectRequest::Ip { standard: true, .. })
+        match &self.connect {
+            ConnectRequest::Ip { standard: true, .. } => {
+                accepts_resource_authorization(Some(b"connect-ip"))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -88,7 +94,7 @@ pub(super) fn recognize(
 pub(super) fn prepare(
     request: &Request<h2::RecvStream>,
     recognized: RecognizedRequest,
-    config: &ServerConfig,
+    shared: &super::super::Shared,
 ) -> Result<RequestKind, StatusCode> {
     match recognized.connect {
         ConnectRequest::Tcp { authority } => uri::parse_connect_authority(&authority)
@@ -98,7 +104,9 @@ pub(super) fn prepare(
             if !uses_capsule_protocol(request) {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            uri::parse_udp_path(&path, &config.udp_proxy.uri_template)
+            shared
+                .udp_template
+                .capture(&path)
                 .map(RequestKind::Udp)
                 .map_err(|_| StatusCode::BAD_REQUEST)
         }
@@ -116,8 +124,13 @@ pub(super) fn prepare(
             if !uses_capsule_protocol(request) {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            prepare_connect_ip(&path, standard, valid_pseudo_headers, config)
-                .map_err(|status| StatusCode::from_u16(status).expect("valid IP request status"))?;
+            prepare_connect_ip(
+                &path,
+                standard,
+                valid_pseudo_headers,
+                shared.ip_template.as_ref(),
+            )
+            .map_err(|status| StatusCode::from_u16(status).expect("valid IP request status"))?;
             Ok(RequestKind::Ip(IpCapsuleMode::Standard))
         }
     }

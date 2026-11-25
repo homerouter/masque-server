@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import shlex
 import shutil
 import stat
@@ -1401,8 +1402,57 @@ class SecurityTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as temporary:
-            isolated = Path(temporary) / "masque-ops"
-            shutil.copytree(SKILL_ROOT, isolated)
+            standalone = Path(temporary) / "standalone" / "masque-ops"
+            shutil.copytree(SKILL_ROOT, standalone)
+            standalone_completed = subprocess.run(
+                [str(standalone / "scripts/masque-ops.py"), "--version"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                standalone_completed.returncode, 0, standalone_completed.stderr
+            )
+            self.assertEqual(
+                standalone_completed.stdout.strip(), f"masque-ops {PACKAGE_VERSION}"
+            )
+
+            packaged = Path(temporary) / "dist"
+            env = os.environ.copy()
+            env["OUTPUT_DIR"] = str(packaged)
+            packaged_run = subprocess.run(
+                [str(ROOT / "scripts/package-ops.sh")],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(packaged_run.returncode, 0, packaged_run.stderr)
+            archive = packaged / f"masque-ops-v{PACKAGE_VERSION}.tar.gz"
+            self.assertTrue(archive.is_file())
+            extract_dir = Path(temporary) / "extracted"
+            extract_dir.mkdir()
+            extracted = subprocess.run(
+                ["tar", "-xzf", str(archive), "-C", str(extract_dir)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(extracted.returncode, 0, extracted.stderr)
+            isolated = extract_dir / f"masque-ops-v{PACKAGE_VERSION}" / "skills" / "masque-ops"
+            self.assertEqual(
+                (isolated / "scripts/install-latest.sh").read_bytes(),
+                (ROOT / "install-latest.sh").read_bytes(),
+            )
+            self.assertEqual(
+                (isolated / "scripts/install-probe.sh").read_bytes(),
+                (ROOT / "install-probe.sh").read_bytes(),
+            )
+            self.assertEqual(
+                (isolated / "assets/fleet.example.toml").read_bytes(),
+                (ROOT / "deploy/config/fleet.example.toml").read_bytes(),
+            )
             completed = subprocess.run(
                 [str(isolated / "scripts/masque-ops.py"), "--version"],
                 text=True,

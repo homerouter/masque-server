@@ -11,18 +11,11 @@ use std::future::poll_fn;
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use boring::asn1::Asn1Time;
-use boring::bn::BigNum;
-use boring::ec::{EcGroup, EcKey};
-use boring::hash::MessageDigest;
-use boring::nid::Nid;
-use boring::pkey::{PKey, Private};
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
-use boring::x509::{X509Builder, X509NameBuilder};
 use bytes::{Buf as _, Bytes};
 use http::{Method, Request, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +24,12 @@ use tokio::task::JoinSet;
 
 use masque::capsule::encoder;
 
+#[path = "support/mod.rs"]
+mod support;
+
+#[path = "resource_exhaustion/http3.rs"]
+mod http3;
+
 const MAX_CONNECTIONS_PER_IP: usize = 8;
 const MAX_PENDING_AUTH_PER_IP: u64 = 2;
 const MAX_TUNNELS_PER_CONNECTION: usize = 4;
@@ -38,30 +37,15 @@ const BAD_PASSWORD_ATTEMPTS: usize = 64;
 const STREAM_ATTEMPTS: usize = 128;
 const DATAGRAMS_PER_TUNNEL: usize = 4_096;
 
-struct TempDir(PathBuf);
+struct TempDir(support::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "masque-resource-pressure-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(support::TempDir::new("masque-resource-pressure"))
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -80,33 +64,9 @@ impl Drop for ChildServer {
     }
 }
 
-fn p256_key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
-}
-
 fn write_identity(dir: &Path) -> (PathBuf, PathBuf) {
-    let key = p256_key();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "localhost").unwrap();
-    let name = name.build();
-    let mut cert = X509Builder::new().unwrap();
-    cert.set_version(2).unwrap();
-    cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-        .unwrap();
-    cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-
-    let cert_path = dir.join("server.crt");
-    let key_path = dir.join("server.key");
-    std::fs::write(&cert_path, cert.build().to_pem().unwrap()).unwrap();
-    std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    let (cert_path, key_path, _) =
+        support::write_ec_identity(dir, "server", Some("localhost"), true);
     (cert_path, key_path)
 }
 

@@ -718,6 +718,322 @@
         }
       ],
       "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 27
+      },
+      "id": 13,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (rate(masque_tcp_relay_bytes_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} ({{transport}}) bytes/s",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (rate(masque_tcp_relay_batches_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} ({{transport}}) batches/s",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "TCP relay throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 27
+      },
+      "id": 14,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "editorMode": "code",
+          "expr": "max by (listener, transport) (masque_event_loop_lag_seconds{listener=~\"$listener\"})",
+          "legendFormat": "{{listener}} lag",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "editorMode": "code",
+          "expr": "max by (listener, transport) (masque_event_loop_lag_max_seconds{listener=~\"$listener\"})",
+          "legendFormat": "{{listener}} lag max",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "editorMode": "code",
+          "expr": "max by (listener, transport) (masque_shard_heartbeat_age_seconds{listener=~\"$listener\"})",
+          "legendFormat": "{{listener}} heartbeat age",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Event loop lag & shard heartbeat",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 27
+      },
+      "id": 15,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, result) (rate(masque_quic_retries_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} retry {{result}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener) (rate(masque_quic_path_migrations_rejected_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} migrations rejected",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener) (rate(masque_quic_cross_shard_forwarded_packets_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} cross-shard packets/s",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "QUIC retries, migrations & cross-shard",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 35
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (rate(masque_auth_cache_hits_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} ({{transport}}) cache hits",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (rate(masque_auth_coalesced_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} ({{transport}}) coalesced",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (rate(masque_auth_argon2_total{listener=~\"$listener\"}[$__rate_interval]))",
+          "legendFormat": "{{listener}} ({{transport}}) argon2",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Auth cache & coalescing",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 35
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "editorMode": "code",
+          "expr": "sum by (result) (increase(masque_tls_reloads_total[5m]))",
+          "legendFormat": "TLS reload {{result}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (result) (increase(masque_roster_reloads_total[5m]))",
+          "legendFormat": "Roster reload {{result}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "editorMode": "code",
+          "expr": "masque_connect_ip_ready",
+          "legendFormat": "CONNECT-IP ready",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Reloads & CONNECT-IP readiness",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 35
+      },
+      "id": 18,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (masque_connections_active{listener=~\"$listener\"}) / clamp_min(sum by (listener, transport) (masque_connections_active_max{listener=~\"$listener\"}), 1)",
+          "legendFormat": "{{listener}} ({{transport}}) connections",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (masque_tunnels_active{listener=~\"$listener\"}) / clamp_min(sum by (listener, transport) (masque_tunnels_active_max{listener=~\"$listener\"}), 1)",
+          "legendFormat": "{{listener}} ({{transport}}) tunnels",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "editorMode": "code",
+          "expr": "sum by (listener, transport) (masque_auth_pending{listener=~\"$listener\"}) / clamp_min(sum by (listener, transport) (masque_auth_pending_max{listener=~\"$listener\"}), 1)",
+          "legendFormat": "{{listener}} ({{transport}}) auth pending",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "description": "Active counts relative to the sum of their high-water marks since process start.",
+      "title": "Share of observed high-water marks",
+      "type": "timeseries"
     }
   ],
   "refresh": "10s",

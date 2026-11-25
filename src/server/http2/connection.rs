@@ -20,9 +20,7 @@ use super::super::MAX_PENDING_AUTH_PER_CONNECTION;
 use super::auth::{self, Authorization};
 use super::request::{self as request_handling, RequestKind};
 use super::support::{ConnectionMetricsGuard, send_error};
-use super::{
-    ConnectionContext, DRAIN_TIMEOUT, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, ip, tcp, udp,
-};
+use super::{ConnectionContext, DRAIN_TIMEOUT, HANDSHAKE_TIMEOUT, ip, tcp, udp};
 use crate::admission::SourceAdmission;
 use crate::client_identity::ClientIdentity;
 
@@ -62,13 +60,13 @@ pub(super) async fn serve(
         return;
     }
 
+    let mut roster_changes = context
+        .client_certs
+        .as_ref()
+        .map(|roster| roster.subscribe());
     let (authenticated_identity, mut applied_roster_generation) =
         if let Some(roster) = &context.client_certs {
-            let identity = tls
-                .ssl()
-                .peer_certificate()
-                .and_then(|cert| cert.to_der().ok())
-                .and_then(|der| auth::identify_current_client(roster, &der));
+            let identity = roster.handshake_identity(tls.ssl());
             let Some((identity, generation)) = identity else {
                 context.metrics.record_auth_failure();
                 warn!(%peer, "closing HTTP/2 connection with no current client identity");
@@ -135,12 +133,6 @@ pub(super) async fn serve(
                 verified: AtomicBool::new(false),
             })
         });
-    let mut roster_sweep = tokio::time::interval_at(
-        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
-        HEARTBEAT_INTERVAL,
-    );
-    roster_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     loop {
         tokio::select! {
             _ = shutdown.wait_for(|requested| *requested), if !draining => {
@@ -148,7 +140,13 @@ pub(super) async fn serve(
                 drain_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
                 connection.graceful_shutdown();
             }
-            _ = roster_sweep.tick(), if authenticated_identity.is_some() => {
+            _ = async {
+                if let Some(changes) = &mut roster_changes {
+                    let _ = changes.changed().await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => {
                 let roster = context
                     .client_certs
                     .as_ref()
@@ -304,7 +302,7 @@ async fn handle_request(
     // Match HTTP/3's ordering: a recognized proxy request authenticates before
     // target parsing or transport-specific validation. This keeps malformed
     // requests from using status differences to bypass the authentication boundary.
-    let kind = match request_handling::prepare(&request, recognized, &context.config) {
+    let kind = match request_handling::prepare(&request, recognized, &context.shared) {
         Ok(kind) => kind,
         Err(status) => {
             let _ = send_error(&mut respond, status);

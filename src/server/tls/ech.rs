@@ -32,7 +32,7 @@ pub(super) struct EchKeys {
     previous: Vec<KeyBundle>,
 }
 
-struct KeyBundle {
+pub(super) struct KeyBundle {
     private_key: Zeroizing<[u8; X25519_KEY_LEN]>,
     configs: Vec<EchConfig>,
 }
@@ -73,7 +73,7 @@ impl EchKeys {
 
     /// Identify the effective public configs and which ones are sent on retry.
     pub(super) fn fingerprint(&self) -> [u8; 32] {
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut digest = boring::sha::Sha256::new();
         for (bundle, retry) in
             std::iter::once((&self.active, 1)).chain(self.previous.iter().map(|bundle| (bundle, 0)))
         {
@@ -83,7 +83,7 @@ impl EchKeys {
                 digest.update(&config.encoded);
             }
         }
-        digest.finish().as_ref().try_into().unwrap()
+        digest.finish()
     }
 
     pub(super) fn validate_certificate(&self, leaf: &X509Ref) -> anyhow::Result<()> {
@@ -192,11 +192,15 @@ impl KeyBundle {
         File::open(path)?
             .take(MAX_PEM_BYTES + 1)
             .read_to_end(&mut pem)?;
+        Self::parse(&pem)
+    }
+
+    pub(super) fn parse(pem: &[u8]) -> anyhow::Result<Self> {
         ensure!(
             pem.len() as u64 <= MAX_PEM_BYTES,
             "ECH PEM bundle exceeds 128 KiB"
         );
-        let pem = std::str::from_utf8(&pem)
+        let pem = std::str::from_utf8(pem)
             .context("ECH PEM is not UTF-8")?
             .trim_start();
         let (key_pem, rest) = pem_block(pem, "PRIVATE KEY")?;

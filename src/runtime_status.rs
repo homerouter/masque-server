@@ -5,10 +5,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
-use ring::{hmac, rand::SecureRandom as _};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ServerConfig;
+use crate::crypto::{HmacSha256Key, rand_bytes};
 
 const MAX_RESPONSE: u64 = 16 * 1024;
 
@@ -40,8 +40,7 @@ impl LoadedConfig {
         tls: TlsFingerprints,
     ) -> anyhow::Result<Self> {
         let mut key = [0; 32];
-        ring::rand::SystemRandom::new()
-            .fill(&mut key)
+        rand_bytes(&mut key)
             .map_err(|_| anyhow::anyhow!("cannot seed local status fingerprints"))?;
         let mut snapshot = Snapshot {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -82,10 +81,7 @@ impl LoadedConfig {
 }
 
 fn digest(key: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
-    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), bytes)
-        .as_ref()
-        .try_into()
-        .unwrap()
+    HmacSha256Key::new(key).sign(bytes)
 }
 
 fn file_digest(key: &[u8; 32], path: &Path) -> anyhow::Result<[u8; 32]> {
@@ -100,13 +96,25 @@ fn sections(
 ) -> anyhow::Result<BTreeMap<String, Section>> {
     let mut value = serde_json::to_value(config)?;
     // Ignore disabled authentication material and the obsolete stealth switch.
-    let credentials: Vec<_> = config.listeners.iter().map(|listener| {
-        if listener.auth.basic_enabled() {
-            if listener.auth.users.is_empty() {
-                serde_json::json!([{"username": listener.auth.username, "password_hash": listener.auth.password_hash}])
-            } else { serde_json::json!(listener.auth.users) }
-        } else { serde_json::json!([]) }
-    }).collect();
+    let credentials: Vec<_> = config
+        .listeners
+        .iter()
+        .map(|listener| {
+            if listener.auth.basic_enabled() {
+                let users: Vec<_> = listener
+                    .auth
+                    .effective_basic_users()
+                    .into_iter()
+                    .map(|(username, password_hash)| {
+                        serde_json::json!({"username": username, "password_hash": password_hash})
+                    })
+                    .collect();
+                serde_json::json!(users)
+            } else {
+                serde_json::json!([])
+            }
+        })
+        .collect();
     for listener in value["listeners"].as_array_mut().unwrap() {
         let auth = listener["auth"].as_object_mut().unwrap();
         for field in ["users", "username", "password_hash", "stealth"] {

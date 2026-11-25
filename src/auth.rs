@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{
+    Output, ParamsString, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
 use argon2::{Algorithm, Argon2};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ring::rand::SecureRandom;
 use zeroize::Zeroizing;
 
 use crate::config::AuthSection;
+use crate::crypto::{HmacSha256Key, rand_bytes};
 
 const MAX_AUTHORIZATION_LEN: usize = 8 * 1024;
 const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -21,7 +23,7 @@ const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_IN_FLIGHT_PASSWORDS: usize = 256;
 
 /// Maximum number of independently revocable credentials on one listener.
-pub(crate) const MAX_BASIC_USERS_PER_LISTENER: usize = 4096;
+pub const MAX_BASIC_USERS_PER_LISTENER: usize = 4096;
 
 /// An immutable set of Basic credentials for one listener.
 pub(crate) struct BasicAuthenticator {
@@ -31,8 +33,11 @@ pub(crate) struct BasicAuthenticator {
 /// One selected credential. A request keeps this snapshot while Argon2 runs,
 /// so a concurrent SIGHUP cannot pair its password with a different hash.
 pub(crate) struct BasicCredential {
-    password_hash: String,
-    cache_key: ring::hmac::Key,
+    version: Option<u32>,
+    params: ParamsString,
+    salt: Option<SaltString>,
+    password_hash: Option<Output>,
+    cache_key: HmacSha256Key,
     verification: Mutex<VerificationState>,
 }
 
@@ -143,6 +148,7 @@ pub fn check_username(username: &str) -> anyhow::Result<()> {
 }
 
 impl BasicAuthenticator {
+    #[allow(dead_code)]
     pub(crate) fn new(username: &str, password_hash: &str) -> anyhow::Result<Self> {
         Self::from_entries(std::iter::once((username, password_hash)))
     }
@@ -151,21 +157,14 @@ impl BasicAuthenticator {
     /// or repeated multi-user tables. Mixing the spellings is rejected so it
     /// is always clear which credentials are active.
     pub(crate) fn from_section(auth: &AuthSection) -> anyhow::Result<Self> {
-        if !auth.users.is_empty() {
-            if !auth.username.is_empty() || !auth.password_hash.is_empty() {
-                bail!(
-                    "auth.username/auth.password_hash cannot be combined with \
-                     [[listeners.auth.users]]"
-                );
-            }
-            return Self::from_entries(
-                auth.users
-                    .iter()
-                    .map(|user| (user.username.as_str(), user.password_hash.as_str())),
+        if !auth.users.is_empty() && (!auth.username.is_empty() || !auth.password_hash.is_empty()) {
+            bail!(
+                "auth.username/auth.password_hash cannot be combined with \
+                 [[listeners.auth.users]]"
             );
         }
 
-        Self::new(&auth.username, &auth.password_hash)
+        Self::from_entries(auth.effective_basic_users())
     }
 
     fn from_entries<'a>(
@@ -186,13 +185,16 @@ impl BasicAuthenticator {
                 bail!("Basic user {username:?} password_hash must use Argon2id");
             }
 
-            let cache_key = ring::hmac::Key::generate(
-                ring::hmac::HMAC_SHA256,
-                &ring::rand::SystemRandom::new(),
-            )
-            .map_err(|_| anyhow::anyhow!("failed to generate authentication cache key"))?;
+            let cache_key = HmacSha256Key::generate()
+                .map_err(|_| anyhow::anyhow!("failed to generate authentication cache key"))?;
             let credential = Arc::new(BasicCredential {
-                password_hash: password_hash.to_owned(),
+                version: parsed.version,
+                params: parsed.params,
+                salt: parsed
+                    .salt
+                    .map(|salt| SaltString::from_b64(salt.as_str()))
+                    .transpose()?,
+                password_hash: parsed.hash,
                 cache_key,
                 verification: Mutex::new(VerificationState::default()),
             });
@@ -252,10 +254,25 @@ impl BasicAuthenticator {
             return AuthPrecheck::Rejected;
         }
 
-        let decoded = match STANDARD.decode(credentials) {
-            Ok(decoded) => Zeroizing::new(decoded),
+        let decoded_len = base64::decoded_len_estimate(credentials.len());
+        if decoded_len <= 64 {
+            let mut output = Zeroizing::new([0_u8; 64]);
+            self.precheck_decoded(credentials, &mut output[..])
+        } else if decoded_len <= 256 {
+            let mut output = Zeroizing::new([0_u8; 256]);
+            self.precheck_decoded(credentials, &mut output[..])
+        } else {
+            let mut output = Zeroizing::new(vec![0; decoded_len]);
+            self.precheck_decoded(credentials, &mut output)
+        }
+    }
+
+    fn precheck_decoded(&self, credentials: &[u8], output: &mut [u8]) -> AuthPrecheck {
+        let len = match STANDARD.decode_slice(credentials, output) {
+            Ok(len) => len,
             Err(_) => return AuthPrecheck::Rejected,
         };
+        let decoded = &output[..len];
         let Some(colon) = decoded.iter().position(|byte| *byte == b':') else {
             return AuthPrecheck::Rejected;
         };
@@ -283,10 +300,13 @@ impl BasicAuthenticator {
 
 impl BasicCredential {
     fn cached(&self, password: &[u8]) -> bool {
-        let state = self.verification.lock().expect("auth cache poisoned");
-        state.success.as_ref().is_some_and(|(digest, expires)| {
-            Instant::now() < *expires
-                && ring::hmac::verify(&self.cache_key, password, digest).is_ok()
+        let success = self
+            .verification
+            .lock()
+            .expect("auth cache poisoned")
+            .success;
+        success.is_some_and(|(digest, expires)| {
+            Instant::now() < expires && self.cache_key.verify(password, &digest)
         })
     }
 
@@ -294,13 +314,10 @@ impl BasicCredential {
     /// Only successful results persist; every new wrong-password attempt still
     /// passes through bounded expensive verification.
     pub(crate) fn begin_verification(self: &Arc<Self>, password: &[u8]) -> PasswordVerification {
-        let digest: [u8; 32] = ring::hmac::sign(&self.cache_key, password)
-            .as_ref()
-            .try_into()
-            .expect("SHA256 tag length");
+        let digest = self.cache_key.sign(password);
         let mut state = self.verification.lock().expect("auth cache poisoned");
         if state.success.as_ref().is_some_and(|(tag, expires)| {
-            Instant::now() < *expires && ring::hmac::verify(&self.cache_key, password, tag).is_ok()
+            Instant::now() < *expires && boring::memcmp::eq(&digest, tag)
         }) {
             return PasswordVerification::Cached;
         }
@@ -332,16 +349,16 @@ impl BasicCredential {
     /// Argon2id is memory-hard by design — tens of milliseconds and ~19 MiB
     /// per call — so this must not run on the event loop.
     pub(crate) fn verify(&self, password: &[u8]) -> bool {
-        let parsed = match PasswordHash::new(&self.password_hash) {
-            Ok(parsed) => parsed,
-            Err(_) => return false,
+        let parsed = PasswordHash {
+            algorithm: Algorithm::Argon2id.ident(),
+            version: self.version,
+            params: self.params.clone(),
+            salt: self.salt.as_ref().map(SaltString::as_salt),
+            hash: self.password_hash,
         };
         let authorized = Argon2::default().verify_password(password, &parsed).is_ok();
         if authorized {
-            let digest = ring::hmac::sign(&self.cache_key, password)
-                .as_ref()
-                .try_into()
-                .expect("SHA256 tag length");
+            let digest = self.cache_key.sign(password);
             self.verification
                 .lock()
                 .expect("auth cache poisoned")
@@ -394,9 +411,7 @@ pub fn hash_password(password: &[u8]) -> anyhow::Result<String> {
     }
 
     let mut salt_bytes = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut salt_bytes)
-        .map_err(|_| anyhow::anyhow!("failed to generate password salt"))?;
+    rand_bytes(&mut salt_bytes).map_err(|_| anyhow::anyhow!("failed to generate password salt"))?;
     let salt = SaltString::encode_b64(&salt_bytes).context("failed to encode password salt")?;
 
     Ok(Argon2::new(

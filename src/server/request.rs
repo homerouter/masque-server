@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use quiche::h3::NameValue;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::{AuthPrecheck, BasicCredential, SharedBasicAuthenticator};
 use crate::config::ServerConfig;
@@ -111,7 +111,7 @@ pub(super) fn prepare_connect_ip(
     path: &str,
     standard: bool,
     valid_pseudo_headers: bool,
-    config: &ServerConfig,
+    template: Option<&uri::ConnectIpTemplate>,
 ) -> Result<(), u16> {
     if !standard {
         // Preserve deployed cf-connect-ip and explicitly configured aliases.
@@ -120,7 +120,7 @@ pub(super) fn prepare_connect_ip(
     if !valid_pseudo_headers {
         return Err(400);
     }
-    let scope = uri::parse_ip_path(path, &config.ip_proxy.uri_template).map_err(|_| 400u16)?;
+    let scope = template.ok_or(400u16)?.capture(path).map_err(|_| 400u16)?;
     if scope.target.is_some() || scope.ipproto.is_some() {
         return Err(501);
     }
@@ -131,6 +131,7 @@ pub(super) fn prepare_connect_ip(
 pub(super) struct RequestContext<'a> {
     pub(super) metrics: &'a crate::metrics::ShardMetrics,
     pub(super) config: &'a ServerConfig,
+    pub(super) shared: &'a super::Shared,
     pub(super) auth: Option<&'a SharedBasicAuthenticator>,
     pub(super) first_auth_deadline: &'a mut Option<std::time::Instant>,
 }
@@ -160,7 +161,7 @@ impl Shard {
         let protocol = headers.protocol.unwrap_or_default();
         let authority = headers.authority.unwrap_or_default();
 
-        info!(
+        debug!(
             stream_id,
             method = %String::from_utf8_lossy(method),
             path = %String::from_utf8_lossy(path),
@@ -279,7 +280,7 @@ impl Shard {
                     pending_errors,
                     stream_id,
                     path,
-                    context.config,
+                    &context.shared.udp_template,
                     &mut pending.udp,
                 );
             }
@@ -288,9 +289,12 @@ impl Shard {
                 standard,
                 valid_pseudo_headers,
             } => {
-                if let Err(status) =
-                    prepare_connect_ip(path, *standard, *valid_pseudo_headers, context.config)
-                {
+                if let Err(status) = prepare_connect_ip(
+                    path,
+                    *standard,
+                    *valid_pseudo_headers,
+                    context.shared.ip_template.as_ref(),
+                ) {
                     Self::send_error_response(h3, quic, pending_errors, stream_id, status);
                     return;
                 }
@@ -314,10 +318,10 @@ impl Shard {
         pending_errors: &mut crate::connection::PendingErrorResponses,
         stream_id: u64,
         path: &str,
-        config: &ServerConfig,
+        template: &uri::ConnectUdpTemplate,
         pending_udp_setups: &mut Vec<(u64, uri::UdpTarget, crate::datagram::DatagramHeader)>,
     ) {
-        let target = match uri::parse_udp_path(path, &config.udp_proxy.uri_template) {
+        let target = match template.capture(path) {
             Ok(target) => target,
             Err(e) => {
                 warn!(stream_id, %e, "bad CONNECT-UDP URI");

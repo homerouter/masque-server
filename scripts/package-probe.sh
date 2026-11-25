@@ -63,6 +63,17 @@ PROBE_BINARY="target/$TARGET/release/masque-probe"
 
 install -d "$STAGING_ROOT/$ARCHIVE_NAME/bin"
 install -m 0755 "$PROBE_BINARY" "$STAGING_ROOT/$ARCHIVE_NAME/bin/masque-probe"
+strip_tool="${STRIP:-}"
+if [ -z "$strip_tool" ]; then
+    if command -v llvm-strip >/dev/null 2>&1; then
+        strip_tool=llvm-strip
+    elif command -v strip >/dev/null 2>&1; then
+        strip_tool="strip"
+    fi
+fi
+if [ -n "$strip_tool" ]; then
+    "$strip_tool" -S "$STAGING_ROOT/$ARCHIVE_NAME/bin/masque-probe" 2>/dev/null || true
+fi
 install -m 0644 README.md "$STAGING_ROOT/$ARCHIVE_NAME/README.md"
 install -m 0644 LICENSE "$STAGING_ROOT/$ARCHIVE_NAME/LICENSE"
 

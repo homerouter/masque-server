@@ -53,7 +53,7 @@ impl DatagramCapsules {
         Ok(datagrams)
     }
 
-    pub(crate) fn decode_with(
+    pub fn decode_with(
         &mut self,
         mut data: &[u8],
         mut receive: impl FnMut(u64, Vec<u8>) -> Result<(), DecodeError>,

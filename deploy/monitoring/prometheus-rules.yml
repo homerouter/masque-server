@@ -74,3 +74,49 @@ groups:
           description: >-
             At least one shard still had live connections after the bounded
             five-second drain. Inspect clients and shutdown logs.
+
+      - alert: MasqueShardHeartbeatStale
+        expr: max by (instance, listener, transport) (masque_shard_heartbeat_age_seconds) > 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: MASQUE shard heartbeat is stale
+          description: >-
+            At least one shard on {{ $labels.listener }} ({{ $labels.transport }})
+            has not updated its heartbeat for over three seconds.
+
+      - alert: MasqueHighEventLoopLag
+        expr: max by (instance, listener, transport) (masque_event_loop_lag_seconds) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE shard event loop lag is elevated
+          description: >-
+            Event loop scheduling lag on {{ $labels.listener }} ({{ $labels.transport }})
+            exceeded 50 ms for more than two minutes.
+
+      - alert: MasqueConnectIpUnavailable
+        expr: masque_connect_ip_enabled == 1 and masque_connect_ip_ready == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: CONNECT-IP is enabled in configuration but not ready
+          description: >-
+            The server is configured for CONNECT-IP but lacks a ready TUN path
+            or healthy server readiness state.
+
+      - alert: MasqueReloadFailed
+        expr: |
+          increase(masque_tls_reloads_total{result="failure"}[5m]) > 0
+          or
+          increase(masque_roster_reloads_total{result="failure"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE configuration reload failed
+          description: >-
+            A TLS identity or client-certificate roster reload failed during the
+            last five minutes. Check logs; previous state remains active.

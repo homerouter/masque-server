@@ -1,7 +1,88 @@
 //! HTTP/3 packet ingress, connection IDs, and timer scheduling.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
+use crate::connection::PublishedCids;
+use crate::server::request::{ConnectRequest, RequestContext};
+use crate::tunnel::tcp::PendingTcpTunnel;
+use crate::tunnel::udp::PendingUdpTunnel;
 use quiche::h3::NameValue as _;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CidRoute {
+    Active(usize),
+    RetiredInitial(usize),
+}
+
+impl CidRoute {
+    fn visible_on(self, listener_start: usize) -> bool {
+        match self {
+            Self::Active(_) => true,
+            Self::RetiredInitial(start) => start == listener_start,
+        }
+    }
+}
+
+/// All shards of a listener derive the same key. Across listeners the same
+/// client-selected DCID must identify independent Initial or Retry exchanges.
+pub(super) struct ListenerCids {
+    pub(super) first_shard: usize,
+    key: crate::crypto::HmacSha256Key,
+}
+
+impl ListenerCids {
+    pub(super) fn new(master: &crate::crypto::HmacSha256Key, first_shard: usize) -> Self {
+        let key = crate::crypto::HmacSha256Key::new(&master.sign(&first_shard.to_be_bytes()));
+        Self { first_shard, key }
+    }
+
+    fn derive(&self, destination: &[u8], reuseport_index: Option<u8>) -> ServerConnectionId {
+        let signed = self.key.sign(destination);
+        let mut id: ServerConnectionId = signed[..CONN_ID_LEN]
+            .try_into()
+            .expect("HMAC output contains a server CID");
+        if let Some(index) = reuseport_index {
+            id[0] = index;
+        }
+        id
+    }
+}
+
+/// Match Linux's reuseport DCID selector even if the kernel delivered an
+/// Initial by four-tuple instead. Shards of one listener have consecutive indices.
+fn initial_owner(listener_start: usize, shards: usize, dcid: &[u8]) -> usize {
+    listener_start + usize::from(dcid.first().copied().unwrap_or(0)) % shards
+}
+
+fn retire_cid(
+    routes: &mut FxHashMap<ServerConnectionId, CidRoute>,
+    local_cids: &mut FxHashMap<ServerConnectionId, u64>,
+    published: &mut PublishedCids,
+    listener_start: usize,
+    id: &[u8],
+) {
+    local_cids.remove(id);
+    if id == published.initial {
+        // Covers both an original DCID that derives this CID and a post-Retry
+        // Initial addressed to the CID itself. Neither should reopen a connection.
+        routes.insert(published.initial, CidRoute::RetiredInitial(listener_start));
+    } else {
+        routes.remove(id);
+        published.remove_spare(id);
+    }
+}
+
+pub(super) fn remove_connection_routes(
+    routes: &mut FxHashMap<ServerConnectionId, CidRoute>,
+    local_cids: &mut FxHashMap<ServerConnectionId, u64>,
+    published: &PublishedCids,
+) {
+    for id in published.all() {
+        routes.remove(id);
+        local_cids.remove(id);
+    }
+}
 
 impl Shard {
     /// Mark every connection whose deadline has arrived as needing servicing.
@@ -9,14 +90,10 @@ impl Shard {
     /// There is at most one queued deadline per live connection.
     pub(super) fn expire_connection_timers(&mut self, now: Instant) {
         let connections = &mut self.connections;
-        let conn_by_index = &self.conn_by_index;
         let dirty = &mut self.dirty;
 
         self.timers.expire(now, |index, at| {
-            let Some(conn_id) = conn_by_index.get(&index) else {
-                return;
-            };
-            let Some(client) = connections.get_mut(conn_id) else {
+            let Some(client) = connections.get_mut(&index) else {
                 return;
             };
             if client.scheduled_deadline != Some(at) {
@@ -44,18 +121,6 @@ impl Shard {
         } else {
             timers.cancel(client.index);
         }
-    }
-
-    fn derive_connection_id(
-        &self,
-        destination: &quiche::ConnectionId<'_>,
-    ) -> quiche::ConnectionId<'static> {
-        let signed = ring::hmac::sign(&self.shared.conn_id_key, destination);
-        let mut id = signed.as_ref()[..CONN_ID_LEN].to_vec();
-        if let Some(index) = self.reuseport_index {
-            id[0] = index;
-        }
-        quiche::ConnectionId::from_vec(id)
     }
 
     /// Apply edge-triggered path notifications after a successful receive.
@@ -117,21 +182,23 @@ impl Shard {
     fn sync_connection_ids(
         shared: &Shared,
         shard: usize,
+        listener_start: usize,
         reuseport_index: Option<u8>,
-        aliases: &mut FxHashMap<quiche::ConnectionId<'static>, quiche::ConnectionId<'static>>,
-        primary: &quiche::ConnectionId<'static>,
+        local_cids: &mut FxHashMap<ServerConnectionId, u64>,
         client: &mut ClientConnection,
     ) {
-        let mut retired = Vec::new();
-        while let Some(id) = client.quic.retired_scid_next() {
-            retired.push(id);
-        }
-        if !retired.is_empty() {
+        if let Some(first) = client.quic.retired_scid_next() {
             let mut routes = shared.cid_shard.write().expect("cid ownership poisoned");
-            for id in retired {
-                routes.remove(&id);
-                aliases.remove(&id);
-                client.retire_connection_id(&id);
+            let mut retired = Some(first);
+            while let Some(id) = retired {
+                retire_cid(
+                    &mut routes,
+                    local_cids,
+                    &mut client.published_cids,
+                    listener_start,
+                    &id,
+                );
+                retired = client.quic.retired_scid_next();
             }
         }
 
@@ -141,9 +208,7 @@ impl Shard {
 
         while client.quic.scids_left() > 0 {
             let mut random = [0u8; CONN_ID_LEN + 16];
-            if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
-                .is_err()
-            {
+            if crate::crypto::rand_bytes(&mut random).is_err() {
                 warn!(
                     connection_index = client.index,
                     "cannot generate spare QUIC connection ID"
@@ -153,7 +218,9 @@ impl Shard {
             if let Some(index) = reuseport_index {
                 random[0] = index;
             }
-            let id = quiche::ConnectionId::from_vec(random[..CONN_ID_LEN].to_vec());
+            let id: ServerConnectionId = random[..CONN_ID_LEN]
+                .try_into()
+                .expect("a fixed-size CID slice");
             let reset_token = u128::from_be_bytes(
                 random[CONN_ID_LEN..]
                     .try_into()
@@ -164,7 +231,11 @@ impl Shard {
             if routes.contains_key(&id) {
                 continue;
             }
-            if let Err(error) = client.quic.new_scid(&id, reset_token, false) {
+            if let Err(error) =
+                client
+                    .quic
+                    .new_scid(&quiche::ConnectionId::from_ref(&id), reset_token, false)
+            {
                 debug!(
                     connection_index = client.index,
                     %error,
@@ -172,11 +243,36 @@ impl Shard {
                 );
                 return;
             }
-            routes.insert(id.clone(), shard);
+            routes.insert(id, CidRoute::Active(shard));
             drop(routes);
-            aliases.insert(id.clone(), primary.clone());
-            client.publish_connection_id(id);
+            local_cids.insert(id, client.index);
+            client.published_cids.add_spare(id);
         }
+    }
+
+    /// Called on a local CID miss. Active routes on other shards are forwarded;
+    /// a retired first CID is consumed without sending or admitting a connection.
+    fn handle_published_cid(
+        &self,
+        id: &[u8],
+        packet: &[u8],
+        from: SocketAddr,
+        batches: &mut [PendingForwardBatch],
+    ) -> bool {
+        let route = self
+            .shared
+            .cid_shard
+            .read()
+            .expect("cid ownership poisoned")
+            .get(id)
+            .copied()
+            .filter(|route| route.visible_on(self.listener_cids.first_shard));
+        if let Some(CidRoute::Active(owner)) = route
+            && owner != self.index
+        {
+            self.queue_forward_packet(owner, packet, from, batches);
+        }
+        route.is_some()
     }
 
     fn queue_forward_packet(
@@ -261,29 +357,11 @@ impl Shard {
             }
         };
 
-        // Established packets carry the server-issued CID and take this fast
-        // path without hashing. If migration made the packet land on another
-        // SO_REUSEPORT shard, the shared ownership map names the right inbox.
-        let key = if let Some((conn_id, client)) = self.connections.get_key_value(&hdr.dcid)
-            && client.primary_connection_id_active()
-        {
-            conn_id.clone()
-        } else if let Some(conn_id) = self.connection_id_aliases.get(&hdr.dcid) {
-            conn_id.clone()
+        // An established packet routes using its active server-issued CID.
+        let key = if let Some(&index) = self.local_cids.get(hdr.dcid.as_ref()) {
+            index
         } else {
-            let direct_owner = self
-                .shared
-                .cid_shard
-                .read()
-                .expect("cid ownership poisoned")
-                .get(&hdr.dcid)
-                .copied();
-            if let Some(owner) = direct_owner {
-                if owner != self.index {
-                    self.queue_forward_packet(owner, buf, from, output.forward_batches);
-                } else {
-                    debug!("connection ownership published without local state or CID alias");
-                }
+            if self.handle_published_cid(&hdr.dcid, buf, from, output.forward_batches) {
                 return;
             }
 
@@ -313,26 +391,26 @@ impl Shard {
                 return;
             }
 
+            if self.reuseport_index.is_some() {
+                let owner = initial_owner(
+                    self.listener_cids.first_shard,
+                    self.listener_shards,
+                    &hdr.dcid,
+                );
+                if owner != self.index {
+                    self.queue_forward_packet(owner, buf, from, output.forward_batches);
+                    return;
+                }
+            }
+
             // A retransmitted first Initial still carries the client's
             // original destination CID. Find the state created for its first
             // copy before deciding this is a new connection.
-            let derived = self.derive_connection_id(&hdr.dcid);
-            if self.connections.contains_key(&derived) {
-                derived
+            let derived = self.listener_cids.derive(&hdr.dcid, self.reuseport_index);
+            if let Some(&index) = self.local_cids.get(&derived) {
+                index
             } else {
-                let derived_owner = self
-                    .shared
-                    .cid_shard
-                    .read()
-                    .expect("cid ownership poisoned")
-                    .get(&derived)
-                    .copied();
-                if let Some(owner) = derived_owner {
-                    if owner != self.index {
-                        self.queue_forward_packet(owner, buf, from, output.forward_batches);
-                    } else {
-                        debug!("derived connection ownership published without local state");
-                    }
+                if self.handle_published_cid(&derived, buf, from, output.forward_batches) {
                     return;
                 }
 
@@ -352,7 +430,7 @@ impl Shard {
                     match quiche::retry(
                         &hdr.scid,
                         &hdr.dcid,
-                        &derived,
+                        &quiche::ConnectionId::from_ref(&derived),
                         &retry_token,
                         hdr.version,
                         output.stateless,
@@ -381,16 +459,13 @@ impl Shard {
                         debug!(%from, "invalid or expired QUIC Retry token");
                         return;
                     };
-                    let expected = self.derive_connection_id(&odcid);
-                    if expected != hdr.dcid {
+                    let expected = self.listener_cids.derive(&odcid, self.reuseport_index);
+                    if expected.as_slice() != hdr.dcid.as_ref() {
                         self.metrics.record_quic_retry_invalid();
                         debug!(%from, "QUIC Retry destination connection ID mismatch");
                         return;
                     }
-                    (
-                        quiche::ConnectionId::from_vec(hdr.dcid.to_vec()),
-                        Some(odcid),
-                    )
+                    (expected, Some(odcid))
                 };
 
                 // Stateful admission happens only after address validation, so
@@ -407,8 +482,9 @@ impl Shard {
                     return;
                 };
 
+                let scid_ref = quiche::ConnectionId::from_ref(&scid);
                 let quic = match quiche::accept_with_buf_factory(
-                    &scid,
+                    &scid_ref,
                     odcid.as_ref(),
                     local,
                     from,
@@ -421,30 +497,39 @@ impl Shard {
                     }
                 };
 
-                info!(shard = self.index, ?scid, %from, "new connection");
+                // Readers can race on an Initial miss. Only the shard that
+                // claims the key may install local state; never overwrite a
+                // concurrent owner or a still-live retirement marker.
+                {
+                    let mut routes = self
+                        .shared
+                        .cid_shard
+                        .write()
+                        .expect("cid ownership poisoned");
+                    let std::collections::hash_map::Entry::Vacant(entry) = routes.entry(scid)
+                    else {
+                        return;
+                    };
+                    entry.insert(CidRoute::Active(self.index));
+                }
 
                 let conn_idx = self.shared.next_conn_index.fetch_add(1, Ordering::Relaxed);
-                self.conn_by_index.insert(conn_idx, scid.clone());
-                // Publish ownership so another shard can hand back a packet
-                // that reaches it after this client migrates, and so TUN
-                // packets can find this connection.
-                self.shared
-                    .cid_shard
-                    .write()
-                    .expect("cid ownership poisoned")
-                    .insert(scid.clone(), self.index);
-                self.shared
-                    .index_shard
-                    .write()
-                    .expect("index ownership poisoned")
-                    .insert(conn_idx, self.index);
+                info!(
+                    shard = self.index,
+                    connection_index = conn_idx,
+                    scid = ?scid_ref,
+                    %from,
+                    "new connection"
+                );
+
+                self.local_cids.insert(scid, conn_idx);
 
                 let mut client = ClientConnection::new(
                     quic,
                     conn_idx,
                     Arc::clone(&self.metrics),
                     source_admission,
-                    scid.clone(),
+                    scid,
                     self.shared.resolver.connection(),
                 );
                 if self.auth.is_some() {
@@ -452,8 +537,8 @@ impl Shard {
                         self.config.server.idle_timeout_secs.max(1),
                     ));
                 }
-                self.connections.insert(scid.clone(), client);
-                scid
+                self.connections.insert(conn_idx, client);
+                conn_idx
             }
         };
 
@@ -471,6 +556,7 @@ impl Shard {
             debug!(%e, "quiche recv error");
             return;
         }
+        client.peer_packets_received = true;
 
         if !Self::handle_path_events(&self.metrics, client) {
             return;
@@ -478,9 +564,9 @@ impl Shard {
         Self::sync_connection_ids(
             &self.shared,
             self.index,
+            self.listener_cids.first_shard,
             self.reuseport_index,
-            &mut self.connection_id_aliases,
-            &key,
+            &mut self.local_cids,
             client,
         );
 
@@ -541,10 +627,7 @@ impl Shard {
     /// read. Capacity and authentication wakeups need the same framing and
     /// lifecycle processing even when the peer sends no additional packet.
     pub(super) fn poll_http3_events(&mut self, conn_idx: u64) {
-        let Some(conn_id) = self.conn_by_index.get(&conn_idx) else {
-            return;
-        };
-        let Some(client) = self.connections.get_mut(conn_id) else {
+        let Some(client) = self.connections.get_mut(&conn_idx) else {
             return;
         };
 
@@ -560,7 +643,6 @@ impl Shard {
         let mut closed_capsule_streams: Vec<u64> = Vec::new();
         let mut finished_capsule_streams: Vec<u64> = Vec::new();
         let mut pending_auth: Vec<PendingAuth> = Vec::new();
-        let early_udp_budget = client.early_udp_budget();
 
         // Process HTTP/3 events.
         if let Some(h3) = &mut client.h3 {
@@ -628,6 +710,7 @@ impl Shard {
                         let tcp_setup_count = pending_setups.tcp.len();
                         let udp_setup_count = pending_setups.udp.len();
                         let mut request_context = RequestContext {
+                            shared: &self.shared,
                             metrics: &self.metrics,
                             config: &self.config,
                             auth: self.auth.as_deref(),
@@ -658,7 +741,7 @@ impl Shard {
                                     matches!(&pending.request, ConnectRequest::Udp { .. });
                                 client.awaiting_auth.insert(
                                     stream_id,
-                                    AwaitingAuth::new(connect_udp, early_udp_budget.clone()),
+                                    AwaitingAuth::new(connect_udp, client.early_udp_budget.clone()),
                                 );
                                 pending_auth.push(pending);
                             }
@@ -677,7 +760,7 @@ impl Shard {
                             debug_assert_eq!(*pending_stream, stream_id);
                             client.pending_udp_tunnels.insert(
                                 stream_id,
-                                PendingUdpTunnel::new(*header, early_udp_budget.clone()),
+                                PendingUdpTunnel::new(*header, client.early_udp_budget.clone()),
                             );
                         }
                     }
@@ -810,5 +893,83 @@ impl Shard {
 
         self.apply_connect_setups(conn_idx, pending_setups);
         self.spawn_auth_verifications(conn_idx, pending_auth);
+    }
+}
+
+#[cfg(test)]
+mod cid_tests {
+    use super::*;
+
+    #[test]
+    fn initial_owner_selects_a_shard_within_the_listener() {
+        let listener_start = 4;
+        let shards = 3;
+        for first in 0..=u8::MAX {
+            let expected = listener_start + usize::from(first) % shards;
+            assert_eq!(initial_owner(listener_start, shards, &[first, 5]), expected);
+        }
+    }
+
+    #[test]
+    fn initial_derivation_and_retirement_are_scoped_to_the_listener() {
+        let master = crate::crypto::HmacSha256Key::new(&[7; 32]);
+        let first = ListenerCids::new(&master, 0);
+        let sibling = ListenerCids::new(&master, 0);
+        let other = ListenerCids::new(&master, 2);
+        let dcid = [42; CONN_ID_LEN];
+        let initial = first.derive(&dcid, Some(0));
+        assert_eq!(initial, sibling.derive(&dcid, Some(0)));
+        let other_initial = other.derive(&dcid, Some(0));
+        assert_ne!(initial, other_initial);
+
+        let mut published = PublishedCids::new(initial);
+        let mut local = FxHashMap::default();
+        let mut routes = FxHashMap::default();
+        local.insert(initial, 1);
+        routes.insert(initial, CidRoute::Active(0));
+        assert!(routes[&initial].visible_on(other.first_shard));
+        retire_cid(
+            &mut routes,
+            &mut local,
+            &mut published,
+            first.first_shard,
+            &initial,
+        );
+        assert!(routes[&initial].visible_on(sibling.first_shard));
+        assert!(!routes[&initial].visible_on(other.first_shard));
+        assert!(routes.insert(other_initial, CidRoute::Active(2)).is_none());
+        remove_connection_routes(&mut routes, &mut local, &published);
+        assert_eq!(routes.get(&other_initial), Some(&CidRoute::Active(2)));
+    }
+
+    #[test]
+    fn retired_initial_stays_reserved_until_close_without_a_wire_route() {
+        let initial = [1; CONN_ID_LEN];
+        let spare = [2; CONN_ID_LEN];
+        let mut published = PublishedCids::new(initial);
+        published.add_spare(spare);
+        let mut routes = FxHashMap::default();
+        let mut local = FxHashMap::default();
+        for id in [initial, spare] {
+            routes.insert(id, CidRoute::Active(3));
+            local.insert(id, 42);
+        }
+        retire_cid(&mut routes, &mut local, &mut published, 3, &initial);
+        assert_eq!(routes.get(&initial), Some(&CidRoute::RetiredInitial(3)));
+        assert!(!local.contains_key(&initial));
+        assert_eq!(routes.get(&spare), Some(&CidRoute::Active(3)));
+        assert_eq!(local.get(&spare), Some(&42));
+
+        retire_cid(&mut routes, &mut local, &mut published, 3, &spare);
+        assert!(!routes.contains_key(&spare));
+        assert!(local.is_empty());
+        // A rotated spare that is still active at close must also be removed.
+        let fresh = [3; CONN_ID_LEN];
+        published.add_spare(fresh);
+        routes.insert(fresh, CidRoute::Active(3));
+        local.insert(fresh, 42);
+        remove_connection_routes(&mut routes, &mut local, &published);
+        assert!(routes.is_empty());
+        assert!(local.is_empty());
     }
 }

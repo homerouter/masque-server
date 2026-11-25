@@ -18,7 +18,7 @@ impl Authority {
                 format!("invalid {what}: user information is not allowed"),
             ));
         }
-        let parsed = masque::uri::parse_connect_authority(value).map_err(|error| {
+        let parsed = masque_wire::uri::parse_connect_authority(value).map_err(|error| {
             ProbeFailure::new(
                 "INVALID_ENDPOINT",
                 format!("invalid {what} {value:?}: {error}"),

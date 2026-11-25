@@ -3,10 +3,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use boring::ssl::{SslContextBuilder, SslMethod};
-use masque::capsule::CapsuleFrame;
-use masque::capsule::decoder::{CapsuleDecoder, DecodeError};
+use masque_wire::capsule::CapsuleFrame;
+use masque_wire::capsule::decoder::{CapsuleDecoder, DecodeError};
 use quiche::h3::NameValue as _;
-use ring::rand::SecureRandom as _;
 
 use crate::credentials::Credentials;
 use crate::endpoint::{Authority, encode_path_segment};
@@ -97,8 +96,7 @@ impl Session {
 
         let mut config = build_config(credentials, insecure, ca_cert)?;
         let mut scid = [0_u8; quiche::MAX_CONN_ID_LEN];
-        ring::rand::SystemRandom::new()
-            .fill(&mut scid)
+        boring::rand::rand_bytes(&mut scid)
             .map_err(|_| ProbeFailure::new("RNG_ERROR", "system random generator failed"))?;
         let connection_id = quiche::ConnectionId::from_ref(&scid);
         let quic = quiche::connect(Some(server_name), &connection_id, local, peer, &mut config)
@@ -224,12 +222,13 @@ impl Session {
         ensure_success_status(status, &target.original)?;
 
         let request = udp_probe_payload(dns);
-        let datagram = masque::datagram::encode_payload(stream, &request).map_err(|error| {
-            ProbeFailure::new(
-                "HTTP_DATAGRAM_ERROR",
-                format!("encode DNS datagram: {error}"),
-            )
-        })?;
+        let datagram =
+            masque_wire::datagram::encode_payload(stream, &request).map_err(|error| {
+                ProbeFailure::new(
+                    "HTTP_DATAGRAM_ERROR",
+                    format!("encode DNS datagram: {error}"),
+                )
+            })?;
         self.quic.dgram_send(&datagram).map_err(|error| {
             ProbeFailure::new(
                 "HTTP_DATAGRAM_ERROR",
@@ -282,7 +281,7 @@ impl Session {
             ));
         };
         let exchange = crate::ip_payload::IpExchange::new(addresses, target, dns)?;
-        let datagram = masque::datagram::encode_payload(stream, &exchange.packet())
+        let datagram = masque_wire::datagram::encode_payload(stream, &exchange.packet())
             .map_err(|_| ProbeFailure::new("HTTP_DATAGRAM_ERROR", "cannot encode IP packet"))?;
         self.quic
             .dgram_send(&datagram)
@@ -431,7 +430,7 @@ impl Session {
             match self.quic.dgram_recv(&mut buffer) {
                 Ok(length) => {
                     let datagram =
-                        masque::datagram::decode(&buffer[..length]).map_err(|error| {
+                        masque_wire::datagram::decode(&buffer[..length]).map_err(|error| {
                             ProbeFailure::new(
                                 "HTTP_DATAGRAM_ERROR",
                                 format!("decode response datagram: {error}"),

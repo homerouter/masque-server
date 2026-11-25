@@ -185,6 +185,9 @@ impl ClientConnection {
     }
 
     pub(super) fn flush_capsule_output(&mut self) {
+        if self.capsule_writable.is_empty() {
+            return;
+        }
         let Some(h3) = self.h3.as_mut() else {
             return;
         };
@@ -228,13 +231,16 @@ impl Shard {
     pub(super) fn read_capsule_bodies(&mut self, dirty: &[u64]) {
         const MAX_FRAMING_RETRIES: usize = 32;
         for index in dirty {
-            let Some(conn_id) = self.conn_by_index.get(index).cloned() else {
+            let Some(client) = self.connections.get(index) else {
                 continue;
             };
+            if client.capsule_readable.is_empty() && client.capsule_read_resumes.is_empty() {
+                continue;
+            }
             let mut framing_before = crate::fxhash::FxHashMap::default();
             for attempt in 0..MAX_FRAMING_RETRIES {
                 self.read_capsule_bodies_once(*index);
-                let Some(client) = self.connections.get_mut(&conn_id) else {
+                let Some(client) = self.connections.get_mut(index) else {
                     break;
                 };
                 if client.quic.local_error().is_some()
@@ -256,7 +262,7 @@ impl Shard {
                 // its frame state before another read, even without a packet.
                 self.poll_http3_events(*index);
                 if attempt + 1 == MAX_FRAMING_RETRIES
-                    && let Some(client) = self.connections.get_mut(&conn_id)
+                    && let Some(client) = self.connections.get_mut(index)
                 {
                     // Continue on a local wake only when this bounded batch
                     // consumed bytes. A partial frame/gap cannot busy-loop.
@@ -271,14 +277,11 @@ impl Shard {
     }
 
     fn read_capsule_bodies_once(&mut self, index: u64) {
-        let Some(id) = self.conn_by_index.get(&index) else {
+        let Some(client) = self.connections.get_mut(&index) else {
             return;
         };
-        let Some(client) = self.connections.get_mut(id) else {
-            return;
-        };
-        let readable = std::mem::take(&mut client.capsule_readable);
-        for stream_id in readable {
+        self.stream_work.extend(client.capsule_readable.drain());
+        for stream_id in self.stream_work.drain(..) {
             client.capsule_read_resumes.remove(&stream_id);
             if client.awaiting_auth.contains_key(&stream_id)
                 || client.pending_udp_tunnels.contains_key(&stream_id)
@@ -416,13 +419,14 @@ impl Shard {
 
     pub(super) fn finish_capsule_bodies(&mut self, dirty: &[u64]) {
         for index in dirty {
-            let Some(id) = self.conn_by_index.get(index) else {
+            let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
-            let Some(client) = self.connections.get_mut(id) else {
+            if client.finished_capsules.is_empty() {
                 continue;
-            };
-            for stream_id in std::mem::take(&mut client.finished_capsules) {
+            }
+            self.stream_work.append(&mut client.finished_capsules);
+            for stream_id in self.stream_work.drain(..) {
                 // All FIN paths drain complete CONNECT-IP control replies.
                 // Reject truncated input before waiting for output credit;
                 // the idle sweep bounds the drain from the first FIN.
@@ -506,6 +510,7 @@ impl Shard {
 mod tests {
     use super::*;
     use crate::admission::SourceAdmissionLimiter;
+    use crate::connection::CONN_ID_LEN;
     use crate::metrics::Metrics;
     use crate::tunnel::resolver::ResolverBudget;
 
@@ -513,10 +518,15 @@ mod tests {
         let local = "127.0.0.1:10000".parse().unwrap();
         let peer = "127.0.0.1:10001".parse().unwrap();
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-        let id = quiche::ConnectionId::from_vec(vec![0xaa; 16]);
-        let quic =
-            quiche::connect_with_buffer_factory(Some("localhost"), &id, local, peer, &mut config)
-                .unwrap();
+        let id = [0xaa; CONN_ID_LEN];
+        let quic = quiche::connect_with_buffer_factory(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&id),
+            local,
+            peer,
+            &mut config,
+        )
+        .unwrap();
         let metrics = Metrics::new(false)
             .register_listener(local, "http3", "none", 1, false, false)
             .remove(0);

@@ -4,83 +4,33 @@
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use boring::asn1::Asn1Time;
-use boring::bn::BigNum;
-use boring::ec::{EcGroup, EcKey};
-use boring::hash::MessageDigest;
-use boring::nid::Nid;
 use boring::pkey::{PKey, Private};
-use boring::x509::{X509Builder, X509NameBuilder};
 
-struct TempDir(PathBuf);
+#[path = "support/mod.rs"]
+mod support;
+
+struct TempDir(support::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        // The tests share a process and run in parallel, so the clock alone
-        // does not separate them: two that start within the same nanosecond
-        // would build the same path and the second `create_dir` would fail.
-        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "masque-check-config-{}-{nonce}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(support::TempDir::new("masque-check-config"))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
-    }
-}
-
-fn p256_key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+fn p256_key() -> boring::pkey::PKey<boring::pkey::Private> {
+    support::p256_key()
 }
 
 fn write_server_identity(dir: &Path) -> (PathBuf, PathBuf) {
-    let key = p256_key();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "localhost").unwrap();
-    let name = name.build();
-
-    let mut cert = X509Builder::new().unwrap();
-    cert.set_version(2).unwrap();
-    cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-        .unwrap();
-    cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-
-    let cert_path = dir.join("server.crt");
-    let key_path = dir.join("server.key");
-    std::fs::write(&cert_path, cert.build().to_pem().unwrap()).unwrap();
-    std::fs::write(
-        &key_path,
-        key.ec_key().unwrap().private_key_to_pem().unwrap(),
-    )
-    .unwrap();
+    let (cert_path, key_path, _) =
+        support::write_ec_identity(dir, "server", Some("localhost"), false);
     (cert_path, key_path)
 }
 
@@ -1050,14 +1000,25 @@ fn status_compares_running_config_and_successful_reload_without_exposing_values(
     }
     // Unix socket paths have a small platform limit; macOS's default temp
     // directory plus the usual test prefix would exceed it.
-    let dir = TempDir(PathBuf::from("/tmp").join(format!(
-            "masque-status-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
+    struct SocketTempDir(PathBuf);
+    impl SocketTempDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for SocketTempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let dir = SocketTempDir(PathBuf::from("/tmp").join(format!(
+        "masque-status-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
     std::fs::create_dir(&dir.0).unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let (cert, key) = write_server_identity(dir.path());

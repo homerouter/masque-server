@@ -11,7 +11,8 @@ fn ipv6_fragments_reach_udp_target() {
     let mut config = server_config(cert, key, ephemeral_addr(), vec![]);
     config.listeners[0].auth.enabled = false;
     fragments::configure(&mut config);
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let target = UdpSocket::bind((fragments::TARGET, 0)).unwrap();
     target.set_nonblocking(true).unwrap();
     for native in [false, true] {

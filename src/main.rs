@@ -1,394 +1,20 @@
+mod cli;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::Parser as _;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
+use cli::commands::{BasicClientArg, Cli, Command, LogFormat};
+use cli::{config_edit, host, support};
 use masque::auth;
 use masque::config::{self, ServerConfig};
-use masque::config_edit;
 use masque::enroll;
-use masque::host;
 use masque::server::{Server, validate_config};
-use masque::support;
-
-/// MASQUE proxy server (CONNECT, CONNECT-UDP, and CONNECT-IP over HTTP/2 or
-/// HTTP/3).
-#[derive(Parser)]
-#[command(name = "masque-server", version)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
-
-    /// Config file path.
-    #[arg(short, long, default_value = "masque.toml")]
-    config: PathBuf,
-
-    /// Owner-only local socket for live configuration status. Its parent must be 0700.
-    #[arg(long, default_value = "/run/masque/status.sock")]
-    status_socket: PathBuf,
-
-    /// TLS certificate path.
-    #[arg(long)]
-    cert: Option<PathBuf>,
-
-    /// TLS private key path.
-    #[arg(long)]
-    key: Option<PathBuf>,
-
-    /// Increase log verbosity (repeatable: -v, -vv, -vvv).
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    verbose: u8,
-
-    /// Log encoding for stderr/journald.
-    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
-    log_format: LogFormat,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum LogFormat {
-    /// Human-readable logs for terminals and `journalctl`.
-    Text,
-    /// Newline-delimited JSON for log collectors.
-    Json,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Read a password from standard input and print an Argon2id PHC hash.
-    HashPassword,
-    /// Read a Basic password from stdin and emit protocol connection details as JSON.
-    ClientConfig {
-        /// Client configuration syntax.
-        #[arg(value_enum)]
-        format: BasicClientArg,
-
-        /// Listener transport included in the connection details.
-        #[arg(long, value_enum, default_value = "http3")]
-        transport: TransportArg,
-
-        /// Public host:port the client dials.
-        #[arg(long)]
-        endpoint: String,
-
-        /// Basic username.
-        #[arg(long)]
-        username: String,
-
-        /// Client-side proxy name.
-        #[arg(long)]
-        name: Option<String>,
-
-        /// Write to a new mode-0600 file instead of stdout.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Summarize the local systemd service, configuration, TLS and last reload.
-    Status,
-    /// Validate the configuration without binding sockets or creating a TUN.
-    CheckConfig,
-    /// Validate the configuration and inspect CONNECT-IP host prerequisites.
-    ///
-    /// This is read-only. It checks Linux forwarding switches and looks for
-    /// TUN, route, firewall, and NAT evidence without changing any of them.
-    Doctor,
-    /// Write a private, shareable JSON diagnostic report with credentials,
-    /// key material, raw configuration, logs, and traffic details excluded.
-    SupportBundle {
-        /// Create the report at this path; an existing path is never replaced.
-        #[arg(long, short)]
-        out: PathBuf,
-    },
-    /// Generate a client key pair for a listener using client-certificate auth.
-    ///
-    /// Prints the `[[clients]]` block to add to the server config, and the JSON
-    /// configuration for the client. Nothing is written to the server config
-    /// automatically: enrolling a client is a deliberate act.
-    EnrollClient {
-        /// Label for this client, used in the server's logs.
-        #[arg(long)]
-        name: String,
-
-        /// Public IP address and port included in the enrollment JSON.
-        #[arg(long)]
-        endpoint: SocketAddr,
-
-        /// Fixed tunnel IPv4 for this client, inside `ip_proxy.ipv4_pool`.
-        ///
-        /// Required for clients that configure their own tunnel interface
-        /// instead of reading the `ADDRESS_ASSIGN` capsule.
-        #[arg(long)]
-        ipv4: Option<Ipv4Addr>,
-
-        /// Fixed tunnel IPv6 for this client, inside `ip_proxy.ipv6_pool`.
-        #[arg(long)]
-        ipv6: Option<Ipv6Addr>,
-
-        /// Write the client JSON here instead of printing it.
-        #[arg(long, short)]
-        out: Option<PathBuf>,
-    },
-    /// Append a `[[listeners]]` block to the configuration file.
-    ///
-    /// Anything not given as a flag is prompted for when standard input is a
-    /// terminal, and required otherwise, so the same command serves an operator
-    /// and a provisioning script.
-    ///
-    /// Before writing, the merged file is validated the way `check-config`
-    /// validates one, and the new address is bound once to see that it is free.
-    /// Whatever fails, the file is left exactly as it was. The bind test
-    /// describes the moment it ran, so it narrows the risk of the restart
-    /// rather than removing it: check that the server came up afterwards.
-    ///
-    /// A new socket is bound at startup, so a restart is required — SIGHUP
-    /// reloads TLS material and active Basic/certificate credentials, not
-    /// listeners.
-    AddListener {
-        /// Address and port for the new socket, for example `0.0.0.0:4443`.
-        #[arg(long)]
-        listen_addr: Option<SocketAddr>,
-
-        /// HTTP transport for this socket. Defaults to http3 for scripted use.
-        #[arg(long, value_enum)]
-        transport: Option<TransportArg>,
-
-        /// Authentication this socket demands. One mode per listener: the mode
-        /// decides which TLS context is built before clients connect.
-        #[arg(long, value_enum)]
-        mode: Option<AuthModeArg>,
-
-        /// Event loops for this listener. Defaults to 1.
-        #[arg(long)]
-        shards: Option<usize>,
-
-        /// Override quic.max_datagram_size for this HTTP/3 listener. Use 1200
-        /// for a low-MTU or nested relay endpoint while leaving direct
-        /// listeners on the global default.
-        #[arg(long)]
-        max_datagram_size: Option<usize>,
-
-        /// Basic username.
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Argon2id PHC hash, as printed by `hash-password`.
-        #[arg(long, conflicts_with = "password_stdin")]
-        password_hash: Option<String>,
-
-        /// Read the password from standard input and hash it here.
-        #[arg(long)]
-        password_stdin: bool,
-
-        /// Legacy flag; Basic authentication failures always return 404.
-        #[arg(long, hide = true, conflicts_with = "disable_auth")]
-        stealth: bool,
-
-        /// Emit a JSON credential file while the plaintext
-        /// password is still available.
-        #[arg(
-            long,
-            value_enum,
-            requires = "client_endpoint",
-            conflicts_with_all = ["password_hash", "dry_run"]
-        )]
-        emit_client: Option<BasicClientArg>,
-
-        /// Public host:port the client dials; never inferred from a wildcard bind address.
-        #[arg(long, requires = "emit_client")]
-        client_endpoint: Option<String>,
-
-        /// Proxy name in the generated client configuration.
-        #[arg(long, requires = "emit_client")]
-        client_name: Option<String>,
-
-        /// Write the secret client configuration to a new mode-0600 file.
-        #[arg(long, requires = "emit_client")]
-        client_out: Option<PathBuf>,
-
-        /// Write `enabled = false`. Anyone who reaches the socket may use the
-        /// proxy, so this is for a listener on a trusted network only.
-        ///
-        /// Conflicts with `--mode`: a listener that demands nothing has no
-        /// authentication mode to pick, and writing one down would describe a
-        /// requirement that is not enforced.
-        #[arg(
-            long,
-            conflicts_with_all = [
-                "mode",
-                "username",
-                "password_hash",
-                "password_stdin",
-                "emit_client",
-                "client_endpoint",
-                "client_name",
-                "client_out"
-            ]
-        )]
-        disable_auth: bool,
-
-        /// Do not try to bind the new address before writing it.
-        ///
-        /// The bind test is what catches an address something else already
-        /// holds. Skip it when the address only becomes available later, for
-        /// example a floating address, or when the service runs in another
-        /// network namespace.
-        #[arg(long)]
-        no_bind_check: bool,
-
-        /// Print the block that would be appended and leave the file alone.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Skip the confirmation prompt.
-        #[arg(long, short)]
-        yes: bool,
-    },
-    /// List Basic usernames without printing password hashes.
-    ListUsers {
-        /// Select a listener by configured address. Optional when there is only
-        /// one Basic listener.
-        #[arg(long)]
-        listen_addr: Option<SocketAddr>,
-
-        /// Disambiguate HTTP/2 and HTTP/3 listeners sharing a numeric address.
-        #[arg(long, value_enum)]
-        transport: Option<TransportArg>,
-    },
-    /// Add another username and password to one Basic listener.
-    AddUser {
-        #[arg(long)]
-        username: String,
-
-        #[arg(long)]
-        listen_addr: Option<SocketAddr>,
-
-        #[arg(long, value_enum)]
-        transport: Option<TransportArg>,
-
-        /// Argon2id PHC hash, as printed by `hash-password`.
-        #[arg(long, conflicts_with = "password_stdin")]
-        password_hash: Option<String>,
-
-        /// Read the plaintext password from standard input and hash it.
-        #[arg(long)]
-        password_stdin: bool,
-
-        /// Emit a JSON credential file while the plaintext
-        /// password is still available.
-        #[arg(
-            long,
-            value_enum,
-            requires = "client_endpoint",
-            conflicts_with = "password_hash"
-        )]
-        emit_client: Option<BasicClientArg>,
-
-        /// Public host:port the client dials; never inferred from a wildcard bind address.
-        #[arg(long, requires = "emit_client")]
-        client_endpoint: Option<String>,
-
-        /// Proxy name in the generated client configuration.
-        #[arg(long, requires = "emit_client")]
-        client_name: Option<String>,
-
-        /// Write the secret client configuration to a new mode-0600 file.
-        #[arg(long, requires = "emit_client")]
-        client_out: Option<PathBuf>,
-    },
-    /// Replace one Basic user's password without changing other accounts.
-    SetPassword {
-        #[arg(long)]
-        username: String,
-
-        #[arg(long)]
-        listen_addr: Option<SocketAddr>,
-
-        #[arg(long, value_enum)]
-        transport: Option<TransportArg>,
-
-        #[arg(long, conflicts_with = "password_stdin")]
-        password_hash: Option<String>,
-
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    /// Remove one Basic user. Refuses to remove a listener's final account.
-    RemoveUser {
-        #[arg(long)]
-        username: String,
-
-        #[arg(long)]
-        listen_addr: Option<SocketAddr>,
-
-        #[arg(long, value_enum)]
-        transport: Option<TransportArg>,
-    },
-}
-
-/// `--mode` on the command line.
-///
-/// Separate from [`config::AuthMode`] so the configuration model stays free of
-/// command-line parsing; the two are mapped in one place below.
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum AuthModeArg {
-    /// RFC 7617 Basic credentials, checked per request.
-    Basic,
-    /// A TLS client certificate, matched against the `[[clients]]` roster.
-    ///
-    /// Accepts the configuration file's own spelling as well: an operator who
-    /// has read `mode = "client_cert"` should not have to discover that the
-    /// flag wants a hyphen.
-    #[value(alias = "client_cert")]
-    ClientCert,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum TransportArg {
-    Http3,
-    Http2,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum BasicClientArg {
-    Json,
-}
-
-impl From<TransportArg> for config::ListenerTransport {
-    fn from(transport: TransportArg) -> Self {
-        match transport {
-            TransportArg::Http3 => Self::Http3,
-            TransportArg::Http2 => Self::Http2,
-        }
-    }
-}
-
-impl From<AuthModeArg> for config::AuthMode {
-    fn from(mode: AuthModeArg) -> Self {
-        match mode {
-            AuthModeArg::Basic => config::AuthMode::Basic,
-            AuthModeArg::ClientCert => config::AuthMode::ClientCert,
-        }
-    }
-}
-
-/// How a listener's authentication reads in `check-config` output.
-///
-/// Deliberately the effective answer rather than the configured `mode`:
-/// `enabled = false` turns any mode off, and reporting the mode it would have
-/// used would describe a listener that demands nothing as if it demanded
-/// something.
-fn auth_label(auth: &config::AuthSection) -> &'static str {
-    if auth.client_cert_enabled() {
-        "client_cert"
-    } else if auth.basic_enabled() {
-        "basic"
-    } else {
-        "disabled"
-    }
-}
 
 /// Generate and print one client enrollment.
 fn enroll_client(
@@ -439,18 +65,19 @@ fn enroll_client(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     if matches!(cli.command, Some(Command::Status)) {
-        return support::print_status(
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(support::print_status(
             &cli.config,
             cli.cert.as_deref(),
             cli.key.as_deref(),
             &cli.status_socket,
-        )
-        .await;
+        ));
     }
     if matches!(cli.command, Some(Command::HashPassword)) {
         let mut password = Zeroizing::new(String::new());
@@ -728,20 +355,13 @@ async fn main() -> anyhow::Result<()> {
             env!("CARGO_PKG_VERSION"),
             cli.config.display()
         );
-        // Which sockets come up, and what each demands of a client. Worth
-        // printing for one listener and necessary for several: authentication
-        // belongs to each listener, so there is no single server-wide mode.
-        //
-        // Reported from the validated plan rather than the parsed file, so the
-        // shard count is the resolved one — `shards = 0` means one per core and
-        // a large value is capped, neither of which the file shows.
         for listener in listeners {
             if listener.transport == masque::config::ListenerTransport::Http3 {
                 println!(
                     "listener {} transport={} auth={} shards={} max_datagram_size={}",
                     listener.listen_addr,
                     listener.transport.as_str(),
-                    auth_label(&listener.auth),
+                    listener.auth.label(),
                     listener.shards,
                     listener.effective_quic_max_datagram_size(cfg.quic.max_datagram_size)
                 );
@@ -750,7 +370,7 @@ async fn main() -> anyhow::Result<()> {
                     "listener {} transport={} auth={} shards={}",
                     listener.listen_addr,
                     listener.transport.as_str(),
-                    auth_label(&listener.auth),
+                    listener.auth.label(),
                     listener.shards
                 );
             }
@@ -827,18 +447,23 @@ async fn main() -> anyhow::Result<()> {
     // certificate credentials. Only a config that was actually loaded from
     // disk is reloadable; defaults have no file to re-read.
     let reload_path = cli.config.exists().then_some(cli.config);
-    let mut server = Server::bind_with_reload(cfg, reload_path).await?;
-    #[cfg(unix)]
-    let _status = match server.start_local_status(&cli.status_socket).await {
-        Ok(status) => Some(status),
-        Err(_) => {
-            warn!(
-                "local runtime status unavailable; configure an owner-only socket directory to enable it"
-            );
-            None
-        }
-    };
-    server.run().await
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let mut server = Server::bind_with_reload(cfg, reload_path).await?;
+        #[cfg(unix)]
+        let _status = match server.start_local_status(&cli.status_socket).await {
+            Ok(status) => Some(status),
+            Err(_) => {
+                warn!(
+                    "local runtime status unavailable; configure an owner-only socket directory to enable it"
+                );
+                None
+            }
+        };
+        server.run().await
+    })
 }
 
 fn read_password_from_stdin() -> anyhow::Result<Zeroizing<String>> {

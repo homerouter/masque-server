@@ -20,8 +20,8 @@ use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
-use masque::capsule::decoder::{CapsuleDecoder, DecodeError};
-use masque::capsule::{CapsuleFrame, encoder};
+use masque_wire::capsule::decoder::{CapsuleDecoder, DecodeError};
+use masque_wire::capsule::{CapsuleFrame, encoder};
 
 use super::{
     HttpDownloadResponse, InFlight, RttHistogram, TcpDownloadResult, ThroughputStats,
@@ -35,6 +35,9 @@ const H2_INITIAL_STREAM_WINDOW: u32 = 16_777_216;
 const H2_SEND_BUFFER: usize = 16_777_216;
 const H2_DATA_FRAME_BUDGET: usize = 256 * 1024;
 const UDP_CAPSULE_BATCH_BYTES: usize = 64 * 1024;
+const MAX_PACE_BURST: u128 = 16;
+const PACE_UNIT: u128 = 1_000_000_000;
+const LATENCY_WARMUP_SAMPLES: usize = 32;
 
 fn runtime() -> Result<Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -42,6 +45,13 @@ fn runtime() -> Result<Runtime> {
         .enable_all()
         .build()
         .context("build HTTP/2 benchmark runtime")
+}
+
+fn current_thread_runtime() -> Result<Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build single-thread HTTP/2 benchmark runtime")
 }
 
 struct Connection {
@@ -60,9 +70,38 @@ impl Connection {
         let mut connector =
             boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls_client())
                 .context("create HTTP/2 TLS connector")?;
-        connector.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let verify_server = std::env::var_os("MASQUE_BENCH_CA_CERT");
+        let verify_tls = crate::benchmark_verify_tls()?;
+        let server_name = if let Some(ca_file) = verify_server {
+            let ca_file = ca_file
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("MASQUE_BENCH_CA_CERT is not valid UTF-8"))?;
+            let server_name = std::env::var("MASQUE_SERVER_NAME")
+                .context("MASQUE_SERVER_NAME is required with MASQUE_BENCH_CA_CERT")?;
+            if server_name.trim().is_empty() {
+                bail!("MASQUE_SERVER_NAME must not be empty");
+            }
+            connector
+                .set_ca_file(&ca_file)
+                .context("load HTTP/2 benchmark CA certificate")?;
+            connector.set_verify(boring::ssl::SslVerifyMode::PEER);
+            server_name
+        } else if verify_tls {
+            let server_name = std::env::var("MASQUE_SERVER_NAME")
+                .context("MASQUE_SERVER_NAME is required with MASQUE_BENCH_VERIFY_TLS=1")?;
+            if server_name.trim().is_empty() {
+                bail!("MASQUE_SERVER_NAME must not be empty");
+            }
+            connector
+                .set_default_verify_paths()
+                .context("load default HTTP/2 CA certificates")?;
+            connector.set_verify(boring::ssl::SslVerifyMode::PEER);
+            server_name
+        } else {
+            connector.set_verify(boring::ssl::SslVerifyMode::NONE);
+            std::env::var("MASQUE_SERVER_NAME").unwrap_or_else(|_| "server".into())
+        };
         connector.set_alpn_protos(b"\x02h2")?;
-        let server_name = std::env::var("MASQUE_SERVER_NAME").unwrap_or_else(|_| "server".into());
         let tls = tokio_boring::connect(connector.build().configure()?, &server_name, tcp)
             .await
             .with_context(|| format!("complete HTTP/2 TLS handshake with {peer}"))?;
@@ -310,7 +349,7 @@ impl UdpTunnel {
             let CapsuleFrame::Datagram(value) = frame else {
                 continue;
             };
-            let (context_id, context_len) = masque::varint::decode(&value)
+            let (context_id, context_len) = masque_wire::varint::decode(&value)
                 .map_err(|_| anyhow::anyhow!("HTTP/2 DATAGRAM capsule has no Context ID"))?;
             if context_id == 0 {
                 payloads.push(value[context_len..].to_vec());
@@ -337,6 +376,38 @@ impl UdpTunnel {
         }
     }
 
+    async fn recv_matching_payload(&mut self, expected: &[u8], timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let chunk = tokio::time::timeout_at(deadline, self.response_body.data())
+                .await
+                .context("HTTP/2 DATAGRAM capsule timeout")?
+                .context("HTTP/2 CONNECT-UDP response ended")??;
+            self.response_body
+                .flow_control()
+                .release_capacity(chunk.len())?;
+            let frames = match self.decoder.decode(&chunk) {
+                Ok(frames) => frames,
+                Err(DecodeError::Incomplete) => Vec::new(),
+                Err(error) => bail!("decode HTTP/2 DATAGRAM capsule: {error:?}"),
+            };
+            for frame in frames {
+                let CapsuleFrame::Datagram(value) = frame else {
+                    continue;
+                };
+                let (context_id, context_len) = masque_wire::varint::decode(&value)
+                    .map_err(|_| anyhow::anyhow!("HTTP/2 DATAGRAM capsule has no Context ID"))?;
+                if context_id != 0 {
+                    continue;
+                }
+                if &value[context_len..] != expected {
+                    bail!("HTTP/2 latency probe payload mismatch");
+                }
+                return Ok(());
+            }
+        }
+    }
+
     async fn poll_data_now(&mut self) -> Poll<Option<Result<Bytes, h2::Error>>> {
         poll_fn(|cx| Poll::Ready(self.response_body.poll_data(cx))).await
     }
@@ -354,7 +425,7 @@ impl UdpTunnel {
         self.decode_chunk(&chunk, &mut payloads)?;
         let received_at = Instant::now();
         for payload in payloads {
-            if payload.len() < 8 {
+            if payload.len() < 8 || (payload.len() > 8 && payload[8] != 0x5a) {
                 continue;
             }
             let sequence = u64::from_be_bytes(payload[..8].try_into().unwrap());
@@ -363,6 +434,35 @@ impl UdpTunnel {
                 stats
                     .rtt
                     .record(received_at.saturating_duration_since(sent_at));
+            }
+        }
+        Ok(())
+    }
+
+    async fn warmup_throughput(&mut self, payload_size: usize) -> Result<()> {
+        const WARMUP_DATAGRAMS: usize = 32;
+        let payload = vec![0x3e; payload_size];
+        let mut capsule_batch = Vec::with_capacity(WARMUP_DATAGRAMS * (payload_size + 16));
+        for _ in 0..WARMUP_DATAGRAMS {
+            encoder::encode_datagram_context_zero(&payload, &mut capsule_batch);
+        }
+        send_data_all(&mut self.request_body, Bytes::from(capsule_batch), false).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        let mut received = 0usize;
+        let mut payloads = Vec::with_capacity(WARMUP_DATAGRAMS);
+        while received < WARMUP_DATAGRAMS {
+            match tokio::time::timeout_at(deadline, self.response_body.data()).await {
+                Ok(Some(Ok(chunk))) => {
+                    self.response_body
+                        .flow_control()
+                        .release_capacity(chunk.len())?;
+                    payloads.clear();
+                    self.decode_chunk(&chunk, &mut payloads)?;
+                    received += payloads.len();
+                }
+                Ok(Some(Err(error))) => return Err(error.into()),
+                Ok(None) => bail!("HTTP/2 CONNECT-UDP response ended during warmup"),
+                Err(_) => break,
             }
         }
         Ok(())
@@ -393,18 +493,47 @@ impl UdpTunnel {
             rtt: RttHistogram::default(),
         };
 
+        let mut pace_last = started;
+        let mut pace_credit = PACE_UNIT;
+
         while Instant::now() < drain_deadline {
+            let mut made_progress = false;
+            loop {
+                match self.poll_data_now().await {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        self.consume_chunk(chunk, &mut in_flight, &mut stats)?;
+                        made_progress = true;
+                    }
+                    Poll::Ready(Some(Err(error))) => return Err(error.into()),
+                    Poll::Ready(None) => {
+                        if in_flight.is_empty() && Instant::now() >= deadline {
+                            break;
+                        }
+                        bail!("HTTP/2 CONNECT-UDP response ended during benchmark");
+                    }
+                    Poll::Pending => break,
+                }
+            }
+
             let now = Instant::now();
             stats.expired += in_flight.expire(now, expiry);
-            let mut made_progress = false;
+
+            if pps != 0 {
+                let elapsed_ns = now.saturating_duration_since(pace_last).as_nanos();
+                pace_credit = (pace_credit + elapsed_ns * 2 * u128::from(pps))
+                    .min(MAX_PACE_BURST * PACE_UNIT);
+                pace_last = now;
+            }
 
             if now < deadline && in_flight.len() < window {
                 let mut available = window - in_flight.len();
                 if pps != 0 {
                     let due = (now.saturating_duration_since(started).as_nanos() * u128::from(pps)
-                        / 1_000_000_000) as u64
+                        / PACE_UNIT) as u64
                         + 1;
-                    available = available.min(due.saturating_sub(stats.sent) as usize);
+                    available = available
+                        .min(due.saturating_sub(stats.sent) as usize)
+                        .min((pace_credit / PACE_UNIT) as usize);
                 }
                 let mut capsule_batch = Vec::with_capacity(
                     UDP_CAPSULE_BATCH_BYTES.min(available.saturating_mul(payload_size + 16)),
@@ -429,6 +558,10 @@ impl UdpTunnel {
                     )
                     .await
                     .context("HTTP/2 send capacity timed out")??;
+                    if pps != 0 {
+                        pace_credit =
+                            pace_credit.saturating_sub(sequences.len() as u128 * PACE_UNIT);
+                    }
                     for sequence in sequences {
                         in_flight.insert(sequence, sent_at);
                         stats.sent += 1;
@@ -458,9 +591,13 @@ impl UdpTunnel {
                 break;
             }
             if !made_progress {
-                match tokio::time::timeout(Duration::from_millis(1), self.response_body.data())
-                    .await
+                let mut wait = Duration::from_millis(1);
+                if pps != 0 && now < deadline && in_flight.len() < window && pace_credit < PACE_UNIT
                 {
+                    let wait_ns = (PACE_UNIT - pace_credit).div_ceil(2 * u128::from(pps));
+                    wait = wait.min(Duration::from_nanos(wait_ns as u64));
+                }
+                match tokio::time::timeout(wait, self.response_body.data()).await {
                     Ok(Some(Ok(chunk))) => {
                         self.consume_chunk(chunk, &mut in_flight, &mut stats)?;
                     }
@@ -567,21 +704,33 @@ pub(super) fn benchmark_udp(
     echo_addr: &str,
     config: UdpBenchConfig,
 ) -> Result<()> {
-    runtime()?.block_on(async {
+    current_thread_runtime()?.block_on(async {
         println!("MASQUE CONNECT-UDP (transport=http2):");
         let setup_started = Instant::now();
         let mut tunnel = UdpTunnel::connect(server_addr, echo_addr).await?;
         let setup = setup_started.elapsed();
 
+        let warmup_payload = vec![0x3d; 64];
+        let mut warmup_capsule = Vec::with_capacity(warmup_payload.len() + 16);
+        encoder::encode_datagram_context_zero(&warmup_payload, &mut warmup_capsule);
+        let warmup_capsule = Bytes::from(warmup_capsule);
+        for _ in 0..LATENCY_WARMUP_SAMPLES {
+            send_data_all(&mut tunnel.request_body, warmup_capsule.clone(), false).await?;
+            tunnel
+                .recv_matching_payload(&warmup_payload, Duration::from_secs(2))
+                .await?;
+        }
         let latency_payload = vec![0x3c; 64];
+        let mut latency_capsule = Vec::with_capacity(latency_payload.len() + 16);
+        encoder::encode_datagram_context_zero(&latency_payload, &mut latency_capsule);
+        let latency_capsule = Bytes::from(latency_capsule);
         let mut latencies = Vec::with_capacity(config.latency_samples);
         for _ in 0..config.latency_samples {
             let started = Instant::now();
-            tunnel.send_payload(&latency_payload).await?;
-            let response = tunnel.recv_payload(Duration::from_secs(2)).await?;
-            if response != latency_payload {
-                bail!("HTTP/2 latency probe payload mismatch");
-            }
+            send_data_all(&mut tunnel.request_body, latency_capsule.clone(), false).await?;
+            tunnel
+                .recv_matching_payload(&latency_payload, Duration::from_secs(2))
+                .await?;
             latencies.push(started.elapsed().as_secs_f64() * 1e6);
         }
         latencies.sort_by(f64::total_cmp);
@@ -597,8 +746,13 @@ pub(super) fn benchmark_udp(
         );
 
         drop(tunnel);
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    runtime()?.block_on(async {
         for payload_size in [64, 1_200] {
             let mut tunnel = UdpTunnel::connect(server_addr, echo_addr).await?;
+            tunnel.warmup_throughput(payload_size).await?;
             let stats = tunnel
                 .run_echo_throughput(
                     payload_size,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use h2::Reason;
 use h2::server::SendResponse;
 use http::{Response, StatusCode};
@@ -17,6 +17,7 @@ use super::support::{
 };
 use crate::capsule::datagram::DatagramCapsules;
 use crate::capsule::encoder;
+use crate::metrics::TunnelProtocol;
 use crate::tunnel::udp::connect_udp_target;
 use crate::uri::UdpTarget;
 use crate::varint;
@@ -67,7 +68,7 @@ pub(super) async fn serve(
         .body(())?;
     let mut send = respond.send_response(response, false)?;
     info!(stream_id, %target_addr, transport = "http2", "UDP tunnel established");
-    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), 1);
+    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), TunnelProtocol::Udp);
     let activity = Arc::new(Activity::new());
     // QUIC varints may encode Context ID zero in 1, 2, 4, or 8 bytes. Keep
     // framing headroom separate from the decoded UDP payload limit below.
@@ -106,19 +107,22 @@ pub(super) async fn serve(
     let target_to_client = async {
         // One extra byte detects a datagram larger than the configured limit;
         // never forward a silently truncated prefix.
-        let mut recv = vec![0_u8; max_payload + 1];
+        let recv_limit = max_payload + 1;
+        let mut recv = BytesMut::with_capacity(recv_limit);
+        let mut capsules = BytesMut::new();
         loop {
-            let mut read = socket.recv(&mut recv).await?;
-            let mut capsules = Vec::new();
+            recv.clear();
+            socket.recv_buf(&mut (&mut recv).limit(recv_limit)).await?;
             // Drain only packets that are already ready. The final capsule can
             // cross the soft byte limit by at most one datagram. Flow control
             // is applied before reading another batch.
             for index in 0..RESPONSE_BATCH_PACKETS {
+                let read = recv.len();
                 if read <= max_payload {
                     if capsules.is_empty() {
                         capsules.reserve(read + 8);
                     }
-                    encoder::encode_datagram_context_zero(&recv[..read], &mut capsules);
+                    encoder::encode_datagram_context_zero(&recv, &mut capsules);
                 } else {
                     debug!(
                         stream_id,
@@ -128,15 +132,16 @@ pub(super) async fn serve(
                 if capsules.len() >= RESPONSE_BATCH_BYTES || index + 1 == RESPONSE_BATCH_PACKETS {
                     break;
                 }
-                match socket.try_recv(&mut recv) {
-                    Ok(len) => read = len,
+                recv.clear();
+                match socket.try_recv_buf(&mut (&mut recv).limit(recv_limit)) {
+                    Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => return Err(error.into()),
                 }
             }
             if !capsules.is_empty() {
                 activity.touch();
-                send_data(&mut send, Bytes::from(capsules), false).await?;
+                send_data(&mut send, capsules.split().freeze(), false).await?;
             }
         }
     };

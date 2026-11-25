@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 use boring::ssl::{HandshakeError, MidHandshakeSslStream, SslConnector, SslMethod, SslStream};
-use ring::rand::SecureRandom as _;
 
 use crate::{TcpMode, report::ProbeFailure};
 
@@ -99,11 +98,9 @@ impl TcpExchange {
             TcpMode::Echo => {
                 exchange.echo = b"masque-probe-tcp-".to_vec();
                 let mut nonce = [0; 32];
-                ring::rand::SystemRandom::new()
-                    .fill(&mut nonce)
-                    .map_err(|_| {
-                        ProbeFailure::new("RANDOM_ERROR", "cannot generate probe nonce")
-                    })?;
+                boring::rand::rand_bytes(&mut nonce).map_err(|_| {
+                    ProbeFailure::new("RANDOM_ERROR", "cannot generate probe nonce")
+                })?;
                 exchange.echo.extend_from_slice(&nonce);
                 exchange.output = exchange.echo.clone();
             }

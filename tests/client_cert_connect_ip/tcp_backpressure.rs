@@ -122,7 +122,8 @@ fn upload_resumes_after_pressure(pending: bool, target_half_closed: bool, empty_
     config.tcp_proxy.deny_targets.clear();
     config.quic.initial_max_stream_data = if pending { 4 * 1024 * 1024 } else { 256 * 1024 };
     config.quic.max_stream_window = config.quic.initial_max_stream_data;
-    let peer = spawn_server(config)[0];
+    let server = spawn_server(config);
+    let peer = server.addr();
     let mut client = Client::connect_with_windows(
         peer,
         None,
@@ -386,7 +387,8 @@ fn download_survives_a_lost_packet_with_a_small_stream_window() {
         config.ip_proxy.enabled = false;
         config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
         config.tcp_proxy.deny_targets.clear();
-        let peer = spawn_server(config)[0];
+        let server = spawn_server(config);
+        let peer = server.addr();
         // The client starts with less stream credit than one target read.
         let mut client = Client::connect_with_transport(
             peer,

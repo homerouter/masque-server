@@ -21,7 +21,7 @@ coverage gap; do not claim equivalent coverage from another platform.
 | Configuration and defaults | `src/config.rs`, `src/server/validation.rs`, `deploy/config/`; run `cargo test --test check_config` and, for editing, `cargo test --test add_listener`; verify old configurations and update examples | Native Rust build; local tests |
 | Linux network fast paths or TUN | `src/net/`, `src/tun.rs`; run applicable Linux-specific checks below and `scripts/e2e-test.sh`; also validate the portable fallback | Linux and potentially privileged Docker/TUN access; macOS does not cover these paths |
 | Operations CLI or installer | `scripts/masque-ops.py`, `.agents/skills/masque-ops/`, installer scripts; run `python3 -m unittest -v tests/test_masque_ops.py` and relevant installer tests; check packaged Skill copies stay synchronized | Python 3 and shell; no live fleet needed |
-| Protocol framing | `src/capsule/`, `src/datagram.rs`, H2/H3 request paths; run relevant integration tests and bounded parser fuzzing below | Native Rust build; fuzzing needs nightly and `cargo-fuzz` |
+| Protocol framing | `crates/masque-wire/src/` and H2/H3 request paths; run relevant integration tests and bounded parser fuzzing below | Native Rust build; fuzzing needs nightly and `cargo-fuzz` |
 
 CI runs `quality` on Linux, `msrv` separately, and `test` on Linux and macOS.
 Its Linux-only shutdown and installer-upgrade tests, release packaging, and the
@@ -44,11 +44,11 @@ the exact environment and commands.
 | HTTP/2 interop | `cargo test --test http2_connect` | Real TLS/H2 CONNECT variants, multiple Basic accounts, both authentication modes, and credential/TLS reload rollback without dropping an established connection |
 | ECH | `cargo test --test http2_connect --test client_cert_connect_ip ech_` | Verified ECH and CONNECT-IP setup on both transports, previous keys and client certificates on HTTP/3, plain TLS on HTTP/2, and invalid configuration rejection |
 | End-user probe | `cargo test -p masque-probe` | Basic/certificate authentication over H2/H3 with live TCP payload and CONNECT-UDP echo round trips, explicit CONNECT-IP setup-only and forwarding-failure checks, and stable result/error handling on Linux and macOS |
-| Observability assets | `cargo test --test monitoring_assets` | Prometheus metric references and importable Grafana JSON |
+| Observability assets | `cargo test --test contracts` | Prometheus metric references, importable Grafana JSON, Dockerfiles, and client config JSON |
 | Service shutdown | `tests/systemd-shutdown.sh` | Real SIGTERM/SIGINT handling and every-shard drain; Linux exercises two shards |
 | Config and host diagnostics | `cargo test --test check_config` | `check-config` accepts what a server accepts; `doctor` remains read-only; support bundles omit credential/identity sentinels |
 | Config editing | `cargo test --test add_listener` | Listener and Basic-account edits are validated, atomic, and preserve deployed comments and secrets |
-| Client config | `cargo test --test client_config` | Credential JSON preserves transport and endpoint, uses private permissions, and refuses existing files |
+| Client config | `cargo test --test contracts client_config` | Credential JSON preserves transport and endpoint, uses private permissions, and refuses existing files |
 | Fleet operations | `python3 -m unittest -v tests/test_masque_ops.py` | Inventory validation, SSH hardening, release guards, secret filtering, deploy verification, and automatic rollback |
 | Linux package | `scripts/package-linux.sh` | Artifact layout and static binary build |
 | Parser fuzzing | `cargo +nightly fuzz run protocol_parsers` | Incremental capsule, datagram, varint, IP, and URI parser safety |

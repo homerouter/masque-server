@@ -32,13 +32,13 @@ impl Variable {
     }
 }
 
-enum Component<'a> {
-    Literal(&'a str),
+enum Component {
+    Literal(Box<str>),
     Variable(Variable),
 }
 
-impl<'a> Component<'a> {
-    fn parse(value: &'a str, variables: &mut HashSet<&'static str>) -> Result<Self, UriError> {
+impl Component {
+    fn parse(value: &str, variables: &mut HashSet<&'static str>) -> Result<Self, UriError> {
         if let Some(name) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
             let variable = Variable::parse(name)?;
             if !variables.insert(variable.name()) {
@@ -48,13 +48,13 @@ impl<'a> Component<'a> {
         } else if value.contains(['{', '}']) || decode(value).is_none() {
             Err(UriError::InvalidTemplate)
         } else {
-            Ok(Self::Literal(value))
+            Ok(Self::Literal(value.into()))
         }
     }
 
     fn capture(&self, value: &str, target: &mut IpTarget) -> Result<(), UriError> {
         match self {
-            Self::Literal(expected) if *expected == value => Ok(()),
+            Self::Literal(expected) if expected.as_ref() == value => Ok(()),
             Self::Literal(_) => Err(UriError::PathMismatch),
             Self::Variable(Variable::Target) => {
                 target.target = parse_target(value)?;
@@ -68,19 +68,20 @@ impl<'a> Component<'a> {
     }
 }
 
-struct QueryParameter<'a> {
-    name: &'a str,
-    value: Component<'a>,
+struct QueryParameter {
+    name: Box<str>,
+    value: Component,
     optional: bool,
 }
 
-struct Template<'a> {
-    path: Vec<Component<'a>>,
-    query: Vec<QueryParameter<'a>>,
+/// A validated RFC 9484 URI template ready to match on each request.
+pub struct ConnectIpTemplate {
+    path: Vec<Component>,
+    query: Vec<QueryParameter>,
 }
 
-impl<'a> Template<'a> {
-    fn parse(template: &'a str) -> Result<Self, UriError> {
+impl ConnectIpTemplate {
+    pub fn parse(template: &str) -> Result<Self, UriError> {
         // The server config stores path/query only. Clients reconstruct the
         // absolute URI using the listener's own authority and secure scheme.
         if !template.starts_with('/')
@@ -124,7 +125,7 @@ impl<'a> Template<'a> {
                     return Err(UriError::InvalidTemplate);
                 }
                 query.push(QueryParameter {
-                    name,
+                    name: name.into(),
                     value: Component::parse(value, &mut variables)?,
                     optional: false,
                 });
@@ -137,7 +138,7 @@ impl<'a> Template<'a> {
                     return Err(UriError::InvalidTemplate);
                 }
                 query.push(QueryParameter {
-                    name,
+                    name: name.into(),
                     value: Component::Variable(variable),
                     optional: true,
                 });
@@ -146,7 +147,7 @@ impl<'a> Template<'a> {
         Ok(Self { path, query })
     }
 
-    fn capture(&self, uri: &str) -> Result<IpTarget, UriError> {
+    pub fn capture(&self, uri: &str) -> Result<IpTarget, UriError> {
         if uri.contains('#') || !uri.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
             return Err(UriError::PathMismatch);
         }
@@ -173,7 +174,7 @@ impl<'a> Template<'a> {
                 let parameter = self
                     .query
                     .iter()
-                    .find(|p| p.name == name)
+                    .find(|p| p.name.as_ref() == name)
                     .ok_or(UriError::PathMismatch)?;
                 if !seen.insert(name) {
                     return Err(UriError::PathMismatch);
@@ -184,7 +185,7 @@ impl<'a> Template<'a> {
         if self
             .query
             .iter()
-            .any(|p| !p.optional && !seen.contains(p.name))
+            .any(|p| !p.optional && !seen.contains(p.name.as_ref()))
         {
             return Err(UriError::PathMismatch);
         }
@@ -198,14 +199,14 @@ impl<'a> Template<'a> {
 /// literal or variable query values, and a final `{?target,ipproto}` (or
 /// `{&target,ipproto}`) expansion. Variables can appear at most once.
 pub fn validate_ip_template(template: &str) -> Result<(), UriError> {
-    Template::parse(template).map(|_| ())
+    ConnectIpTemplate::parse(template).map(|_| ())
 }
 
 /// Match the complete configured URI and validate RFC 9484 scope variables.
 /// A variable omitted from the template means wildcard, but one present in a
 /// required component must be supplied and must not be empty.
 pub fn parse_ip_path(path: &str, template: &str) -> Result<IpTarget, UriError> {
-    Template::parse(template)?.capture(path)
+    ConnectIpTemplate::parse(template)?.capture(path)
 }
 
 /// Decode exactly once, rejecting malformed escapes and non-UTF-8 data.

@@ -1,6 +1,10 @@
 //! Startup configuration and listener validation shared with check-config.
 
+use std::net::IpAddr;
+
 use super::*;
+use crate::client_identity::{ClientRegistry, configure_client_cert_verification};
+use crate::server::listener_address::AddressConflict;
 
 const QUIC_UDP_BUFFER_COMPAT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -46,21 +50,26 @@ pub(super) fn any_client_cert_listener(config: &ServerConfig) -> bool {
 }
 
 pub(super) fn listener_auth_label(listener: &ResolvedListener) -> &'static str {
-    if listener.auth.client_cert_enabled() {
-        "client_cert"
-    } else if listener.auth.basic_enabled() {
-        "basic"
-    } else {
-        "disabled"
+    listener.auth.label()
+}
+
+fn ensure_range<T: PartialOrd + std::fmt::Display + Copy>(
+    name: &str,
+    value: T,
+    min: T,
+    max: T,
+    unit: &str,
+) -> anyhow::Result<()> {
+    if !(min..=max).contains(&value) {
+        anyhow::bail!("{name} ({value}) must be between {min} and {max}{unit}");
     }
+    Ok(())
 }
 
 pub(super) fn is_loopback(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(ip) => ip.is_loopback(),
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map_or_else(|| ip.is_loopback(), |ip| ip.is_loopback()),
+        IpAddr::V6(ip) => ip.is_loopback(),
     }
 }
 
@@ -270,58 +279,59 @@ pub(super) fn validate_server_config(
     )
     .context("ip_proxy")?;
 
-    if !(1..=MAX_CONFIGURED_CONNECTIONS).contains(&config.server.max_connections) {
-        anyhow::bail!(
-            "server.max_connections ({}) must be between 1 and {}",
-            config.server.max_connections,
-            MAX_CONFIGURED_CONNECTIONS
-        );
-    }
-    if !(1..=MAX_CONFIGURED_CONNECTIONS_PER_IP).contains(&config.server.max_connections_per_ip) {
-        anyhow::bail!(
-            "server.max_connections_per_ip ({}) must be between 1 and {}",
-            config.server.max_connections_per_ip,
-            MAX_CONFIGURED_CONNECTIONS_PER_IP
-        );
-    }
-    if !(1..=MAX_PENDING_AUTH_GLOBAL).contains(&config.server.max_pending_auth_per_ip) {
-        anyhow::bail!(
-            "server.max_pending_auth_per_ip ({}) must be between 1 and {}",
-            config.server.max_pending_auth_per_ip,
-            MAX_PENDING_AUTH_GLOBAL
-        );
-    }
-    if !(1..=MAX_TUNNELS_PER_CONNECTION).contains(&config.server.max_tunnels_per_connection) {
-        anyhow::bail!(
-            "server.max_tunnels_per_connection ({}) must be between 1 and {}",
-            config.server.max_tunnels_per_connection,
-            MAX_TUNNELS_PER_CONNECTION
-        );
-    }
+    ensure_range(
+        "server.max_connections",
+        config.server.max_connections,
+        1,
+        MAX_CONFIGURED_CONNECTIONS,
+        "",
+    )?;
+    ensure_range(
+        "server.max_connections_per_ip",
+        config.server.max_connections_per_ip,
+        1,
+        MAX_CONFIGURED_CONNECTIONS_PER_IP,
+        "",
+    )?;
+    ensure_range(
+        "server.max_pending_auth_per_ip",
+        config.server.max_pending_auth_per_ip,
+        1,
+        MAX_PENDING_AUTH_GLOBAL,
+        "",
+    )?;
+    ensure_range(
+        "server.max_tunnels_per_connection",
+        config.server.max_tunnels_per_connection,
+        1,
+        MAX_TUNNELS_PER_CONNECTION,
+        "",
+    )?;
     const MAX_TARGET_CONNECT_TIMEOUT_SECS: u64 = 300;
-    if !(1..=MAX_TARGET_CONNECT_TIMEOUT_SECS).contains(&config.tcp_proxy.connect_timeout_secs) {
-        anyhow::bail!(
-            "tcp_proxy.connect_timeout_secs ({}) must be between 1 and {}",
-            config.tcp_proxy.connect_timeout_secs,
-            MAX_TARGET_CONNECT_TIMEOUT_SECS
-        );
-    }
-    if !(1..=MAX_TARGET_CONNECT_TIMEOUT_SECS).contains(&config.udp_proxy.connect_timeout_secs) {
-        anyhow::bail!(
-            "udp_proxy.connect_timeout_secs ({}) must be between 1 and {}",
-            config.udp_proxy.connect_timeout_secs,
-            MAX_TARGET_CONNECT_TIMEOUT_SECS
-        );
-    }
+    ensure_range(
+        "tcp_proxy.connect_timeout_secs",
+        config.tcp_proxy.connect_timeout_secs,
+        1,
+        MAX_TARGET_CONNECT_TIMEOUT_SECS,
+        "",
+    )?;
+    ensure_range(
+        "udp_proxy.connect_timeout_secs",
+        config.udp_proxy.connect_timeout_secs,
+        1,
+        MAX_TARGET_CONNECT_TIMEOUT_SECS,
+        "",
+    )?;
     if config.quic.retry_connection_threshold == 0 {
         anyhow::bail!("quic.retry_connection_threshold must be at least 1");
     }
-    if !(1..=300).contains(&config.quic.retry_token_ttl_secs) {
-        anyhow::bail!(
-            "quic.retry_token_ttl_secs ({}) must be between 1 and 300",
-            config.quic.retry_token_ttl_secs
-        );
-    }
+    ensure_range(
+        "quic.retry_token_ttl_secs",
+        config.quic.retry_token_ttl_secs,
+        1,
+        300,
+        "",
+    )?;
 
     if let Some(addr) = config.observability.listen_addr
         && !is_loopback(addr.ip())
@@ -391,34 +401,33 @@ pub(super) fn validate_server_config(
             MAX_QUIC_STREAM_WINDOW
         );
     }
-    if !(1..=MAX_QUIC_STREAMS_BIDI).contains(&config.quic.initial_max_streams_bidi) {
-        anyhow::bail!(
-            "quic.initial_max_streams_bidi ({}) must be between 1 and {}",
-            config.quic.initial_max_streams_bidi,
-            MAX_QUIC_STREAMS_BIDI
-        );
-    }
+    ensure_range(
+        "quic.initial_max_streams_bidi",
+        config.quic.initial_max_streams_bidi,
+        1,
+        MAX_QUIC_STREAMS_BIDI,
+        "",
+    )?;
     for (name, value) in [
-        ("dgram_recv_queue_len", config.quic.dgram_recv_queue_len),
-        ("dgram_send_queue_len", config.quic.dgram_send_queue_len),
+        (
+            "quic.dgram_recv_queue_len",
+            config.quic.dgram_recv_queue_len,
+        ),
+        (
+            "quic.dgram_send_queue_len",
+            config.quic.dgram_send_queue_len,
+        ),
     ] {
-        if !(1..=MAX_QUIC_DATAGRAM_QUEUE_LEN).contains(&value) {
-            anyhow::bail!(
-                "quic.{name} ({value}) must be between 1 and {MAX_QUIC_DATAGRAM_QUEUE_LEN}"
-            );
-        }
+        ensure_range(name, value, 1, MAX_QUIC_DATAGRAM_QUEUE_LEN, "")?;
     }
 
-    if !(quiche::MIN_CLIENT_INITIAL_LEN..=MAX_DATAGRAM_SIZE)
-        .contains(&config.quic.max_datagram_size)
-    {
-        anyhow::bail!(
-            "quic.max_datagram_size ({}) must be between {} and {} bytes",
-            config.quic.max_datagram_size,
-            quiche::MIN_CLIENT_INITIAL_LEN,
-            MAX_DATAGRAM_SIZE
-        );
-    }
+    ensure_range(
+        "quic.max_datagram_size",
+        config.quic.max_datagram_size,
+        quiche::MIN_CLIENT_INITIAL_LEN,
+        MAX_DATAGRAM_SIZE,
+        " bytes",
+    )?;
     for plan in &listeners {
         let Some(max_datagram_size) = plan.listener.max_datagram_size else {
             continue;
@@ -430,14 +439,13 @@ pub(super) fn validate_server_config(
                 plan.listener.listen_addr
             );
         }
-        if !(quiche::MIN_CLIENT_INITIAL_LEN..=MAX_DATAGRAM_SIZE).contains(&max_datagram_size) {
-            anyhow::bail!(
-                "listener {} max_datagram_size ({max_datagram_size}) must be between {} and {} bytes",
-                plan.listener.listen_addr,
-                quiche::MIN_CLIENT_INITIAL_LEN,
-                MAX_DATAGRAM_SIZE
-            );
-        }
+        ensure_range(
+            &format!("listener {} max_datagram_size", plan.listener.listen_addr),
+            max_datagram_size,
+            quiche::MIN_CLIENT_INITIAL_LEN,
+            MAX_DATAGRAM_SIZE,
+            " bytes",
+        )?;
     }
 
     for (name, size, sysctl) in [
@@ -468,60 +476,65 @@ pub(super) fn validate_server_config(
         }
     }
 
-    if !(1..=MAX_HTTP2_STREAM_WINDOW).contains(&config.http2.initial_stream_window) {
-        anyhow::bail!(
-            "http2.initial_stream_window ({}) must be between 1 and {MAX_HTTP2_STREAM_WINDOW}",
-            config.http2.initial_stream_window
-        );
-    }
-    if !(1..=MAX_HTTP2_CONNECTION_WINDOW).contains(&config.http2.initial_connection_window) {
-        anyhow::bail!(
-            "http2.initial_connection_window ({}) must be between 1 and {MAX_HTTP2_CONNECTION_WINDOW}",
-            config.http2.initial_connection_window
-        );
-    }
-    if !(1..=MAX_HTTP2_CONCURRENT_STREAMS).contains(&config.http2.max_concurrent_streams) {
-        anyhow::bail!(
-            "http2.max_concurrent_streams ({}) must be between 1 and {}",
-            config.http2.max_concurrent_streams,
-            MAX_HTTP2_CONCURRENT_STREAMS
-        );
-    }
-    if !(1..=MAX_HTTP2_HEADER_LIST_SIZE).contains(&config.http2.max_header_list_size) {
-        anyhow::bail!(
-            "http2.max_header_list_size ({}) must be between 1 and {}",
-            config.http2.max_header_list_size,
-            MAX_HTTP2_HEADER_LIST_SIZE
-        );
-    }
-    if !(1..=MAX_HTTP2_SEND_BUFFER_SIZE).contains(&config.http2.max_send_buffer_size) {
-        anyhow::bail!(
-            "http2.max_send_buffer_size ({}) must be between 1 and {}",
-            config.http2.max_send_buffer_size,
-            MAX_HTTP2_SEND_BUFFER_SIZE
-        );
-    }
+    ensure_range(
+        "http2.initial_stream_window",
+        config.http2.initial_stream_window,
+        1,
+        MAX_HTTP2_STREAM_WINDOW,
+        "",
+    )?;
+    ensure_range(
+        "http2.initial_connection_window",
+        config.http2.initial_connection_window,
+        1,
+        MAX_HTTP2_CONNECTION_WINDOW,
+        "",
+    )?;
+    ensure_range(
+        "http2.max_concurrent_streams",
+        config.http2.max_concurrent_streams,
+        1,
+        MAX_HTTP2_CONCURRENT_STREAMS,
+        "",
+    )?;
+    ensure_range(
+        "http2.max_header_list_size",
+        config.http2.max_header_list_size,
+        1,
+        MAX_HTTP2_HEADER_LIST_SIZE,
+        "",
+    )?;
+    ensure_range(
+        "http2.max_send_buffer_size",
+        config.http2.max_send_buffer_size,
+        1,
+        MAX_HTTP2_SEND_BUFFER_SIZE,
+        "",
+    )?;
     const MAX_HTTP2_DATA_FRAME_BUDGET: usize = 16 * 1024 * 1024;
-    if !(1..=MAX_HTTP2_DATA_FRAME_BUDGET).contains(&config.http2.data_frame_budget) {
-        anyhow::bail!(
-            "http2.data_frame_budget ({}) must be between 1 and \
-             {MAX_HTTP2_DATA_FRAME_BUDGET}",
-            config.http2.data_frame_budget
-        );
-    }
-    if !(1..=65_527).contains(&config.http2.max_datagram_size) {
-        anyhow::bail!(
-            "http2.max_datagram_size ({}) must be between 1 and 65527 bytes",
-            config.http2.max_datagram_size
-        );
-    }
+    ensure_range(
+        "http2.data_frame_budget",
+        config.http2.data_frame_budget,
+        1,
+        MAX_HTTP2_DATA_FRAME_BUDGET,
+        "",
+    )?;
+    ensure_range(
+        "http2.max_datagram_size",
+        config.http2.max_datagram_size,
+        1,
+        65_527,
+        " bytes",
+    )?;
 
-    if config.ip_proxy.enabled && !(1..=u16::MAX as usize).contains(&config.ip_proxy.tun_mtu) {
-        anyhow::bail!(
-            "ip_proxy.tun_mtu ({}) must be between 1 and {}",
+    if config.ip_proxy.enabled {
+        ensure_range(
+            "ip_proxy.tun_mtu",
             config.ip_proxy.tun_mtu,
-            u16::MAX
-        );
+            1,
+            u16::MAX as usize,
+            "",
+        )?;
     }
 
     if config.ip_proxy.enabled
@@ -602,6 +615,83 @@ pub(super) fn validate_server_config(
         total_shards,
         address_pool,
     })
+}
+
+pub(super) fn build_quic_config(
+    config: &ServerConfig,
+    max_datagram_size: usize,
+    client_certs: Option<Arc<SharedRoster>>,
+    tls_identity: Arc<tls::SharedTlsIdentity>,
+) -> anyhow::Result<quiche::Config> {
+    let mut builder = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls())
+        .map_err(|e| anyhow::anyhow!("failed to create TLS context: {e}"))?;
+    tls::disable_early_data(&mut builder);
+    tls::configure_dynamic_identity(&mut builder, tls_identity)?;
+    if let Some(roster) = client_certs {
+        configure_client_cert_verification(&mut builder, roster, false)?;
+    }
+    let mut quic_config =
+        quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, builder)
+            .map_err(|e| anyhow::anyhow!("failed to build QUIC config: {e}"))?;
+
+    quic_config.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)?;
+
+    let idle_timeout_ms = config
+        .server
+        .idle_timeout_secs
+        .checked_mul(1000)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "server.idle_timeout_secs ({}) is too large",
+                config.server.idle_timeout_secs
+            )
+        })?;
+
+    quic_config.set_max_idle_timeout(idle_timeout_ms);
+    quic_config.set_max_recv_udp_payload_size(max_datagram_size);
+    quic_config.set_max_send_udp_payload_size(max_datagram_size);
+    quic_config.set_initial_max_data(config.quic.initial_max_data);
+    quic_config.set_initial_max_stream_data_bidi_local(config.quic.initial_max_stream_data);
+    quic_config.set_initial_max_stream_data_bidi_remote(config.quic.initial_max_stream_data);
+    quic_config.set_initial_max_stream_data_uni(config.quic.initial_max_stream_data);
+    quic_config.set_initial_max_streams_bidi(config.quic.initial_max_streams_bidi);
+    quic_config.set_initial_max_streams_uni(100);
+    quic_config.set_max_connection_window(config.quic.max_connection_window);
+    quic_config.set_max_stream_window(config.quic.max_stream_window);
+    quic_config.set_disable_active_migration(false);
+    quic_config.set_active_connection_id_limit(ACTIVE_CONNECTION_ID_LIMIT);
+    quic_config.set_disable_dcid_reuse(false);
+    quic_config.set_path_challenge_recv_max_queue_len(PATH_CHALLENGE_RECV_QUEUE_LEN);
+    quic_config.enable_pacing(true);
+    quic_config.discover_pmtu(config.quic.discover_pmtu);
+
+    quic_config
+        .set_cc_algorithm_name(&config.quic.cc_algorithm)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "unknown quic.cc_algorithm {:?} (expected cubic, reno, or bbr2)",
+                config.quic.cc_algorithm
+            )
+        })?;
+    quic_config
+        .set_initial_congestion_window_packets(config.quic.initial_congestion_window_packets);
+
+    if config.quic.enable_dgram {
+        quic_config.enable_dgram(
+            true,
+            config.quic.dgram_recv_queue_len,
+            config.quic.dgram_send_queue_len,
+        );
+    }
+
+    Ok(quic_config)
+}
+
+pub(super) fn build_h3_config() -> anyhow::Result<quiche::h3::Config> {
+    let mut h3_config = quiche::h3::Config::new()?;
+    h3_config.set_max_field_section_size(8192);
+    h3_config.enable_extended_connect(true);
+    Ok(h3_config)
 }
 
 #[cfg(test)]

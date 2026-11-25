@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 
-#[cfg(not(target_os = "linux"))]
-use super::BUF_SIZE;
 use super::MAX_DATAGRAM_SIZE;
+#[cfg(not(target_os = "linux"))]
+use super::quic_client::BUF_SIZE;
 
 const RECEIVE_BUDGET: usize = 2048;
 #[cfg(target_os = "linux")]

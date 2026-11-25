@@ -115,7 +115,10 @@ can require TUN creation at startup with `ip_proxy.require_tun = true`.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/server/mod.rs` | Server startup, shard event loop, and tunnel coordination |
+| `src/server/mod.rs` | Server startup, listener lifecycle, and shared resources |
+| `src/server/shard.rs` | Single-owner QUIC shard event loop and connection storage |
+| `src/server/reload.rs` | Configuration reload and identity replacement |
+| `src/server/tun_dispatch.rs` | TUN setup, address leasing, and return-path dispatch |
 | `src/server/listener_address.rs` | Listener bind-address overlap rules used by planning and binding |
 | `src/server/validation.rs` | Startup and `check-config` validation, listener planning, and resource ceilings |
 | `src/server/shard_tunnels.rs` | HTTP/3 CONNECT setup, TCP relay, and tunnel teardown |
@@ -141,14 +144,14 @@ can require TUN creation at startup with `ip_proxy.require_tun = true`.
 | `src/systemd.rs` | Dependency-free systemd readiness and watchdog notification |
 | `src/net/quic.rs` | QUIC UDP receive/send batching, GSO/GRO, and portable fallbacks |
 | `src/net/target_udp.rs` | Batched target UDP I/O, GSO, and truncation detection |
+| `src/server/udp_response.rs` | Bounded storage and recycling for HTTP/3 target UDP responses |
 | `src/net/timer.rs` | Per-shard Linux deadline timer and portable Tokio fallback |
 | `src/tunnel/tcp.rs` | TCP connection setup and bounded bidirectional relay |
 | `src/tunnel/udp.rs` | Per-target CONNECT-UDP state and send staging |
 | `src/tunnel/ip.rs` | CONNECT-IP assignment and activity state |
 | `src/tunnel/resolver.rs` | Shared and per-connection system DNS budgets |
 | `src/server/capsules.rs` | Bounded HTTP/3 DATAGRAM capsule input/output |
-| `src/capsule/` | Capsule Protocol encoding and incremental decoding |
-| `src/datagram.rs` | HTTP Datagram framing and Context ID handling |
+| `crates/masque-wire/src/` | Capsule and HTTP Datagram framing, varints, URI templates, and IP packet parsing |
 | `src/scheduler.rs` | Dirty-connection scheduling and one replaceable deadline per connection |
 | `src/runtime_status.rs` | Private local socket and keyed loaded-configuration fingerprints |
 | `src/auth.rs` | Basic credential parsing and Argon2id verification |
@@ -158,20 +161,20 @@ can require TUN creation at startup with `ip_proxy.require_tun = true`.
 | `src/routing.rs` | Assigned-address to tunnel ownership mapping |
 
 The primary server remains one crate so release LTO can optimize across the
-QUIC, scheduler, and tunnel boundary. Platform-specific network code is a
-module boundary rather than a crate boundary.
+QUIC, scheduler, and tunnel boundary. The server and its tools share the
+`masque-wire` crate, whose protocol routines are also eligible for release LTO.
 
 ## Navigating the HTTP/3 server
 
-`src/server/mod.rs` coordinates several lifecycles. Search for these symbols
-rather than relying on line numbers:
+These modules coordinate the HTTP/3 server lifecycle.
 
 1. `validate_config` and `validate_server_config` in `validation.rs` check the
    listener plan and shared settings. Address overlap rules are in `listener_address.rs` and are
    also used when binding resolves ephemeral ports. `Server::bind_with_reload`
    constructs shared resources and listeners; `Server::run` starts and drains
    their tasks.
-2. `Shard::bind` / `Shard::from_socket` construct a shard; `Shard::run` waits
+2. In `shard.rs`, `Shard::bind` and `Shard::from_socket` construct a shard.
+   `Shard::run` waits
    for packet, timer, setup, relay, and shutdown events. `handle_packet` in
    `shard_packets.rs` handles ingress, and `drive_connections` in
    `shard_output.rs` advances ready connections.
@@ -180,7 +183,7 @@ rather than relying on line numbers:
    shard applies completed setups in `shard_tunnels.rs` and relays UDP and TUN
    traffic in `shard_datagrams.rs` through its `apply_*`, `handle_*`, and
    `relay_*` methods.
-4. `reload_configuration` prepares and installs reloadable state; the reload
+4. `reload_configuration` in `reload.rs` prepares and installs reloadable state. The reload
    listener and roster enforcement coordinate the effect on active sessions.
 
 Keep ownership and event-loop boundaries explicit when extracting a cohesive
@@ -194,11 +197,11 @@ applicable tests using the [change matrix](testing.md#select-checks-for-a-change
 
 | Invariant | Implementation and regression evidence |
 | --- | --- |
-| A QUIC connection is mutated by its owning shard | `Shard::run` and packet routing in `src/server/mod.rs`; migration and shard-routing coverage in `tests/client_cert_connect_ip.rs` |
+| A QUIC connection is mutated by its owning shard | `Shard::run` and `handle_packet` in `src/server/shard.rs` and `src/server/shard_packets.rs`; migration and shard-routing coverage in `tests/client_cert_connect_ip.rs` |
 | Blocking DNS and Argon2 do not block a shard; work remains bounded across cancellation | `src/tunnel/resolver.rs` and `src/server/authentication.rs`, including their unit tests for cancelled lookups and shared authentication work |
 | Queues and buffers remain bounded; UDP overload may drop instead of growing without limit | Queue limits in `src/server/mod.rs`, `src/tunnel/udp.rs`, and `src/net/`; `tests/resource_exhaustion.rs` and the Linux pressure checks in [Testing](testing.md#scheduled-verification) |
 | TCP flow control provides backpressure | `src/tunnel/tcp.rs` and `src/server/http2/tcp.rs`; transport integration tests in `tests/http2_connect.rs` and Docker E2E |
-| Configuration validation and reload fail safely | `src/config.rs`, `validate_server_config` in `src/server/validation.rs` and `reload_configuration` in `src/server/mod.rs`; `tests/check_config.rs`, `tests/http2_connect.rs`, and `tests/client_cert_connect_ip.rs` |
+| Configuration validation and reload fail safely | `src/config.rs`, `src/server/validation.rs`, and `src/server/reload.rs`; `tests/check_config.rs`, `tests/http2_connect.rs`, and `tests/client_cert_connect_ip.rs` |
 | Linux fast paths have portable boundaries | `src/net/quic.rs`, `src/net/target_udp.rs`, `src/net/timer.rs`, and `src/tun.rs`; Linux-specific and macOS coverage are distinguished in [Testing](testing.md#linux-specific-checks) |
 
 ## Event loop
@@ -267,7 +270,9 @@ migration depend on a particular Linux kernel capability.
 After the handshake, the server advertises one spare connection ID. A client
 can therefore move to a replacement source address without reusing the CID
 visible on the old path. Every active server CID maps to the same shard-owned
-connection; retired IDs are removed and replenished. quiche validates a new
+connection. Each listener derives its first server CID independently. Retirement
+removes the active route, while the listener reserves that first CID until
+connection teardown to suppress delayed Initial packets. quiche validates a new
 path with PATH_CHALLENGE/PATH_RESPONSE before the server transfers its
 per-source admission guard or reports `PeerMigrated`. A source at its configured
 connection limit cannot receive a migrated connection. Migration is an HTTP/3

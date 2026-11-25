@@ -209,6 +209,29 @@ impl AuthSection {
     pub fn stealth_enabled(&self) -> bool {
         self.basic_enabled()
     }
+
+    /// Canonical display label for this listener's effective authentication mode.
+    pub fn label(&self) -> &'static str {
+        if self.client_cert_enabled() {
+            "client_cert"
+        } else if self.basic_enabled() {
+            "basic"
+        } else {
+            "disabled"
+        }
+    }
+
+    /// Configured Basic username/hash pairs, preserving legacy scalar fields.
+    pub fn effective_basic_users(&self) -> Vec<(&str, &str)> {
+        if self.users.is_empty() {
+            vec![(self.username.as_str(), self.password_hash.as_str())]
+        } else {
+            self.users
+                .iter()
+                .map(|user| (user.username.as_str(), user.password_hash.as_str()))
+                .collect()
+        }
+    }
 }
 
 /// One listening socket.

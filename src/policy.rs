@@ -51,11 +51,45 @@ impl TargetRestrictions {
     }
 }
 
+#[derive(Default)]
+struct NetworkMasks {
+    v4: Box<[(u32, u32)]>,
+    v6: Box<[(u128, u128)]>,
+}
+
+impl FromIterator<IpNet> for NetworkMasks {
+    fn from_iter<T: IntoIterator<Item = IpNet>>(networks: T) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for network in networks {
+            match network {
+                IpNet::V4(net) => v4.push((net.network().into(), net.netmask().into())),
+                IpNet::V6(net) => v6.push((net.network().into(), net.netmask().into())),
+            }
+        }
+        Self {
+            v4: v4.into(),
+            v6: v6.into(),
+        }
+    }
+}
+
+struct CompiledPolicy {
+    allow: NetworkMasks,
+    deny: NetworkMasks,
+}
+
+fn matches_network<T>(addr: T, rules: &[(T, T)]) -> bool
+where
+    T: Copy + PartialEq + std::ops::BitAnd<Output = T>,
+{
+    rules.iter().any(|&(network, mask)| addr & mask == network)
+}
+
 /// Policy checker for target addresses.
 #[derive(Clone)]
 pub struct TargetPolicy {
-    allow: Vec<IpNet>,
-    deny: Vec<IpNet>,
+    compiled: Arc<CompiledPolicy>,
     restrictions: Option<TargetRestrictions>,
 }
 
@@ -66,8 +100,10 @@ impl TargetPolicy {
     /// particular, silently dropping a deny rule could permit its targets.
     pub fn new(allow: &[String], deny: &[String]) -> anyhow::Result<Self> {
         Ok(Self {
-            allow: parse_cidrs(allow, "allow_targets")?,
-            deny: parse_cidrs(deny, "deny_targets")?,
+            compiled: Arc::new(CompiledPolicy {
+                allow: parse_cidrs(allow, "allow_targets")?,
+                deny: parse_cidrs(deny, "deny_targets")?,
+            }),
             restrictions: None,
         })
     }
@@ -104,21 +140,17 @@ impl TargetPolicy {
         {
             return false;
         }
-        // Deny takes precedence
-        for net in &self.deny {
-            if net.contains(&addr) {
-                return false;
+        let CompiledPolicy { allow, deny } = self.compiled.as_ref();
+        match addr {
+            IpAddr::V4(addr) => {
+                let addr = u32::from(addr);
+                !matches_network(addr, &deny.v4) && matches_network(addr, &allow.v4)
+            }
+            IpAddr::V6(addr) => {
+                let addr = u128::from(addr);
+                !matches_network(addr, &deny.v6) && matches_network(addr, &allow.v6)
             }
         }
-
-        // Must match at least one allow entry
-        for net in &self.allow {
-            if net.contains(&addr) {
-                return true;
-            }
-        }
-
-        false
     }
 
     /// Check a list of resolved addresses — allowed if at least one is allowed.
@@ -132,7 +164,7 @@ impl TargetPolicy {
     }
 }
 
-fn parse_cidrs(strings: &[String], field: &str) -> anyhow::Result<Vec<IpNet>> {
+fn parse_cidrs(strings: &[String], field: &str) -> anyhow::Result<NetworkMasks> {
     strings
         .iter()
         .enumerate()

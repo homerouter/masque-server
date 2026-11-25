@@ -243,7 +243,8 @@ fn json_config(value: &impl serde::Serialize) -> serde_json::Result<String> {
 }
 
 /// Quote a value as a TOML basic string.
-pub(crate) fn toml_string(value: &str) -> String {
+#[doc(hidden)]
+pub fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {

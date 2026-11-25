@@ -3,9 +3,11 @@
 // CONNECT-UDP: /.well-known/masque/udp/{target_host}/{target_port}/
 // CONNECT-IP:  /.well-known/masque/ip/{target}/{ipproto}/
 
+use std::borrow::Cow;
+
 mod connect_ip;
 
-pub use connect_ip::{parse_ip_path, validate_ip_template};
+pub use connect_ip::{ConnectIpTemplate, parse_ip_path, validate_ip_template};
 
 /// Parsed CONNECT-UDP target from the URI path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +65,10 @@ impl std::fmt::Display for UriError {
 impl std::error::Error for UriError {}
 
 /// Percent-decode a URI component (minimal: %XX sequences).
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
     let mut result = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -79,7 +84,10 @@ fn percent_decode(s: &str) -> String {
         result.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&result).into_owned()
+    Cow::Owned(
+        String::from_utf8(result)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    )
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -97,33 +105,42 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// `/.well-known/masque/udp/`). The two trailing segments are
 /// `{target_host}/{target_port}/`.
 pub fn parse_udp_path(path: &str, template: &str) -> Result<UdpTarget, UriError> {
-    let udp_prefix = extract_prefix(template);
+    parse_udp_prefix(path, extract_prefix(template))
+}
 
-    let rest = path
-        .strip_prefix(&udp_prefix)
-        .ok_or(UriError::PathMismatch)?;
+/// A CONNECT-UDP URI template with its literal path prefix prepared once.
+pub struct ConnectUdpTemplate(Box<str>);
 
-    // Split remaining path into segments, filtering empty
-    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-
-    if segments.is_empty() {
-        return Err(UriError::MissingSegment("target_host".into()));
-    }
-    if segments.len() < 2 {
-        return Err(UriError::MissingSegment("target_port".into()));
+impl ConnectUdpTemplate {
+    pub fn new(template: &str) -> Self {
+        Self(extract_prefix(template).into())
     }
 
-    let host = percent_decode(segments[0]);
-    let port_str = percent_decode(segments[1]);
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| UriError::InvalidPort(port_str.clone()))?;
+    pub fn capture(&self, path: &str) -> Result<UdpTarget, UriError> {
+        parse_udp_prefix(path, &self.0)
+    }
+}
 
+fn parse_udp_prefix(path: &str, prefix: &str) -> Result<UdpTarget, UriError> {
+    let rest = path.strip_prefix(prefix).ok_or(UriError::PathMismatch)?;
+    let mut segments = rest.split('/').filter(|segment| !segment.is_empty());
+    let host = segments
+        .next()
+        .ok_or_else(|| UriError::MissingSegment("target_host".into()))?;
+    let port = segments
+        .next()
+        .ok_or_else(|| UriError::MissingSegment("target_port".into()))?;
+    let port_text = percent_decode(port);
+    let port = port_text
+        .parse::<u16>()
+        .map_err(|_| UriError::InvalidPort(port_text.into_owned()))?;
     if port == 0 {
         return Err(UriError::InvalidPort("0".into()));
     }
-
-    Ok(UdpTarget { host, port })
+    Ok(UdpTarget {
+        host: percent_decode(host).into_owned(),
+        port,
+    })
 }
 
 /// Parse the authority form used by standard HTTP CONNECT.
@@ -171,11 +188,10 @@ pub fn parse_connect_authority(authority: &str) -> Result<TcpTarget, UriError> {
 }
 
 /// Extract the static prefix from a URI template (everything before the first `{`).
-fn extract_prefix(template: &str) -> String {
-    match template.find('{') {
-        Some(pos) => template[..pos].to_string(),
-        None => template.to_string(),
-    }
+fn extract_prefix(template: &str) -> &str {
+    template
+        .split_once('{')
+        .map_or(template, |(prefix, _)| prefix)
 }
 
 #[cfg(test)]

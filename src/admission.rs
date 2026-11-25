@@ -5,15 +5,45 @@
 //! The table is bounded by live admissions: every key owns at least one guard,
 //! and every guard is released when its connection task or QUIC state drops.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+const SOURCE_BUCKETS: usize = 16;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct SourceBucket(Mutex<HashMap<IpAddr, usize>>);
+
 struct Inner {
     max_per_ip: usize,
-    // Source addresses are attacker-influenced, so retain HashMap's randomized
-    // hashing rather than using the packet-path FxHashMap here.
-    counts: Mutex<HashMap<IpAddr, usize>>,
+    // Source addresses are peer-controlled; use randomized hashing for
+    // both the bucket selection and the maps inside the buckets.
+    bucket_hash: RandomState,
+    counts: [SourceBucket; SOURCE_BUCKETS],
+}
+
+impl Inner {
+    fn bucket(&self, source: IpAddr) -> usize {
+        self.bucket_hash.hash_one(source) as usize % SOURCE_BUCKETS
+    }
+
+    fn lock_bucket(&self, index: usize) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.counts[index]
+            .0
+            .lock()
+            .expect("source admissions poisoned")
+    }
+
+    fn increment(&self, counts: &mut HashMap<IpAddr, usize>, source: IpAddr) -> bool {
+        let count = counts.entry(source).or_default();
+        if *count >= self.max_per_ip {
+            return false;
+        }
+        *count += 1;
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -27,23 +57,18 @@ impl SourceAdmissionLimiter {
         Self {
             inner: Arc::new(Inner {
                 max_per_ip,
-                counts: Mutex::new(HashMap::new()),
+                bucket_hash: RandomState::new(),
+                counts: std::array::from_fn(|_| SourceBucket::default()),
             }),
         }
     }
 
     pub(crate) fn try_acquire(&self, source: IpAddr) -> Option<SourceAdmission> {
-        let source = canonical_ip(source);
-        let mut counts = self
-            .inner
-            .counts
-            .lock()
-            .expect("source admissions poisoned");
-        let count = counts.entry(source).or_default();
-        if *count >= self.inner.max_per_ip {
+        let source = source.to_canonical();
+        let mut counts = self.inner.lock_bucket(self.inner.bucket(source));
+        if !self.inner.increment(&mut counts, source) {
             return None;
         }
-        *count += 1;
         Some(SourceAdmission {
             source,
             inner: Arc::clone(&self.inner),
@@ -64,36 +89,35 @@ impl SourceAdmission {
     /// Move a live admission to a newly validated source address.
     ///
     /// QUIC can keep one transport connection alive while its peer address
-    /// changes. Updating both counters under the same lock prevents a
+    /// changes. Updating both counters while holding their locks prevents a
     /// migration from temporarily escaping the per-source bound, and leaves
     /// the original admission untouched when the destination source is full.
     pub(crate) fn try_rebind(&mut self, source: IpAddr) -> bool {
-        let source = canonical_ip(source);
+        let source = source.to_canonical();
         if source == self.source {
             return true;
         }
 
-        let mut counts = self
-            .inner
-            .counts
-            .lock()
-            .expect("source admissions poisoned");
-        if !counts.get(&self.source).is_some_and(|count| *count > 0) {
-            debug_assert!(false, "live source admission has no counter");
-            return false;
-        }
-        if counts.get(&source).copied().unwrap_or_default() >= self.inner.max_per_ip {
-            return false;
-        }
-
-        *counts.entry(source).or_default() += 1;
-        let previous = counts
-            .get_mut(&self.source)
-            .expect("live source admission checked above");
-        *previous -= 1;
-        let remove_previous = *previous == 0;
-        if remove_previous {
-            counts.remove(&self.source);
+        let previous = self.inner.bucket(self.source);
+        let next = self.inner.bucket(source);
+        let mut first = self.inner.lock_bucket(previous.min(next));
+        if previous == next {
+            if !self.inner.increment(&mut first, source) {
+                return false;
+            }
+            decrement(&mut first, self.source);
+        } else {
+            // Opposite migrations must acquire both locks in the same order.
+            let mut second = self.inner.lock_bucket(previous.max(next));
+            let (old, new) = if previous < next {
+                (&mut first, &mut second)
+            } else {
+                (&mut second, &mut first)
+            };
+            if !self.inner.increment(new, source) {
+                return false;
+            }
+            decrement(old, self.source);
         }
         self.source = source;
         true
@@ -102,29 +126,19 @@ impl SourceAdmission {
 
 impl Drop for SourceAdmission {
     fn drop(&mut self) {
-        let mut counts = self
-            .inner
-            .counts
-            .lock()
-            .expect("source admissions poisoned");
-        let Some(count) = counts.get_mut(&self.source) else {
-            debug_assert!(false, "live source admission has no counter");
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&self.source);
-        }
+        let mut counts = self.inner.lock_bucket(self.inner.bucket(self.source));
+        decrement(&mut counts, self.source);
     }
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
+fn decrement(counts: &mut HashMap<IpAddr, usize>, source: IpAddr) {
+    let Some(count) = counts.get_mut(&source) else {
+        debug_assert!(false, "live source admission has no counter");
+        return;
+    };
+    *count -= 1;
+    if *count == 0 {
+        counts.remove(&source);
     }
 }
 

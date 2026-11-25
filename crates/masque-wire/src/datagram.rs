@@ -50,6 +50,7 @@ impl std::error::Error for DatagramError {}
 impl DatagramError {
     /// RFC 9297 Section 2.1 requires a connection error for QSID failures.
     /// A malformed Context ID is a separate, tunnel-specific payload error.
+    #[inline]
     pub fn is_connection_error(&self) -> bool {
         matches!(
             self,
@@ -78,6 +79,7 @@ pub struct HttpDatagramRef<'a> {
 }
 
 /// Decode an HTTP Datagram without allocating or copying its payload.
+#[inline]
 pub fn decode_ref(buf: &[u8]) -> Result<HttpDatagramRef<'_>, DatagramError> {
     let (qsid, qlen) = varint::decode(buf).map_err(|_| DatagramError::MissingQuarterStreamId)?;
     if qsid > MAX_QUARTER_STREAM_ID {
@@ -139,6 +141,7 @@ pub struct DatagramHeader {
 impl DatagramHeader {
     /// Build the header for `stream_id`, which must be a client-initiated
     /// bidirectional stream.
+    #[inline]
     pub fn new(stream_id: u64) -> Result<Self, DatagramError> {
         if !stream_id.is_multiple_of(4) || stream_id > varint::MAX_VALUE {
             return Err(DatagramError::InvalidStreamId(stream_id));
@@ -188,6 +191,7 @@ pub fn encode_payload(stream_id: u64, payload: &[u8]) -> Result<Vec<u8>, Datagra
 }
 
 /// Encode a raw payload into a reusable output buffer.
+#[inline]
 pub fn encode_payload_into(
     stream_id: u64,
     payload: &[u8],

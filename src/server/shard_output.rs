@@ -37,7 +37,6 @@ impl Shard {
     ) {
         let socket = &mut self.socket;
         let connections = &mut self.connections;
-        let conn_by_index = &self.conn_by_index;
         let timers = &mut self.timers;
         let metrics = &self.metrics;
         let share_ready = cfg!(target_os = "linux") && dirty.len() > 1;
@@ -52,10 +51,7 @@ impl Shard {
             {
                 Self::flush_ready_batch(socket, batch, metrics).await;
             }
-            let Some(conn_id) = conn_by_index.get(index) else {
-                continue;
-            };
-            let Some(client) = connections.get_mut(conn_id) else {
+            let Some(client) = connections.get_mut(index) else {
                 continue;
             };
             let share_connection = share_ready

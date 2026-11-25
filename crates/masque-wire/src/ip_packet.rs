@@ -29,6 +29,8 @@ pub enum ParseError {
     InvalidIhl(u8),
     /// Packet is shorter than the header indicates.
     Truncated,
+    /// A routing extension is malformed or can redirect the packet.
+    UnsafeRouting,
 }
 
 impl std::fmt::Display for ParseError {
@@ -38,6 +40,7 @@ impl std::fmt::Display for ParseError {
             ParseError::UnknownVersion(v) => write!(f, "unknown IP version {v}"),
             ParseError::InvalidIhl(ihl) => write!(f, "invalid IPv4 IHL: {ihl}"),
             ParseError::Truncated => write!(f, "packet truncated"),
+            ParseError::UnsafeRouting => write!(f, "unsafe IP routing options"),
         }
     }
 }
@@ -46,14 +49,19 @@ impl std::error::Error for ParseError {}
 
 /// Parse the IP header from a raw packet and extract routing-relevant fields.
 pub fn parse(packet: &[u8]) -> Result<IpPacketInfo, ParseError> {
-    if packet.is_empty() {
-        return Err(ParseError::TooShort);
-    }
+    parse_header(packet, false)
+}
 
-    let version = packet[0] >> 4;
-    match version {
-        4 => parse_v4(packet),
-        6 => parse_v6(packet),
+/// Parse and reject routing options that could change the destination.
+pub fn parse_and_check_egress(packet: &[u8]) -> Result<IpPacketInfo, ParseError> {
+    parse_header(packet, true)
+}
+
+#[inline]
+fn parse_header(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, ParseError> {
+    match *packet.first().ok_or(ParseError::TooShort)? >> 4 {
+        4 => parse_v4(packet, require_safe_routing),
+        6 => parse_v6(packet, require_safe_routing),
         v => Err(ParseError::UnknownVersion(v)),
     }
 }
@@ -76,69 +84,66 @@ pub fn dst_addr(packet: &[u8]) -> Result<IpAddr, ParseError> {
 /// after extension headers in initial/atomic fragments. Noninitial fragment
 /// payload is opaque. Ordinary transport packets take a short fixed path;
 /// extension traversal is bounded by the packet length.
-pub(crate) fn has_safe_routing(packet: &[u8]) -> bool {
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) => {
-            let header_len = usize::from(packet[0] & 15) * 4;
-            if header_len < 20 || packet.len() < header_len {
-                return false;
+#[cfg(test)]
+fn has_safe_routing(packet: &[u8]) -> bool {
+    parse_and_check_egress(packet).is_ok()
+}
+
+fn safe_v4_options(packet: &[u8], header_len: usize) -> bool {
+    let mut offset = 20;
+    while offset < header_len {
+        match packet[offset] {
+            0 => break,
+            1 => {
+                offset += 1;
+                continue;
             }
-            let mut offset = 20;
-            while offset < header_len {
-                match packet[offset] {
-                    0 => break,
-                    1 => {
-                        offset += 1;
-                        continue;
-                    }
-                    131 | 137 => return false,
-                    _ => {}
-                }
-                let Some(&length) = packet.get(offset + 1) else {
-                    return false;
-                };
-                if length < 2 || offset + usize::from(length) > header_len {
-                    return false;
-                }
-                offset += usize::from(length);
-            }
-            true
+            131 | 137 => return false,
+            _ => {}
         }
-        Some(6) if packet.len() >= 40 => {
-            let mut next = packet[6];
-            let mut offset = 40;
-            loop {
-                if next == 43 {
-                    return false;
-                }
-                if !matches!(next, 0 | 60 | 44 | 51) {
-                    return true;
-                }
-                let Some(header) = packet.get(offset..).filter(|header| header.len() >= 8) else {
-                    return false;
-                };
-                if next == 44 && u16::from_be_bytes([header[2], header[3]]) & 0xfff8 != 0 {
-                    // RFC 8200 section 4.5: only offset zero contains the
-                    // post-fragment header chain. Later fragments contain
-                    // opaque data, and their Next Header is not used for
-                    // reassembly. Every fragment's preceding headers have
-                    // already been checked; the mandatory first fragment
-                    // must pass the full chain check before reaching TUN.
-                    return true;
-                }
-                let length = match next {
-                    44 => 8,
-                    51 => (usize::from(header[1]) + 2) * 4,
-                    _ => (usize::from(header[1]) + 1) * 8,
-                };
-                if length > header.len() {
-                    return false;
-                }
-                next = header[0];
-                offset += length;
-            }
+        let Some(&length) = packet.get(offset + 1) else {
+            return false;
+        };
+        if length < 2 || offset + usize::from(length) > header_len {
+            return false;
         }
-        _ => false,
+        offset += usize::from(length);
+    }
+    true
+}
+
+fn safe_v6_extensions(packet: &[u8]) -> bool {
+    let mut next = packet[6];
+    let mut offset = 40;
+    loop {
+        if next == 43 {
+            return false;
+        }
+        if !matches!(next, 0 | 60 | 44 | 51) {
+            return true;
+        }
+        let Some(header) = packet.get(offset..).filter(|header| header.len() >= 8) else {
+            return false;
+        };
+        if next == 44 && u16::from_be_bytes([header[2], header[3]]) & 0xfff8 != 0 {
+            // RFC 8200 section 4.5: only offset zero contains the
+            // post-fragment header chain. Later fragments contain
+            // opaque data, and their Next Header is not used for
+            // reassembly. Every fragment's preceding headers have
+            // already been checked; the mandatory first fragment
+            // must pass the full chain check before reaching TUN.
+            return true;
+        }
+        let length = match next {
+            44 => 8,
+            51 => (usize::from(header[1]) + 2) * 4,
+            _ => (usize::from(header[1]) + 1) * 8,
+        };
+        if length > header.len() {
+            return false;
+        }
+        next = header[0];
+        offset += length;
     }
 }
 
@@ -179,7 +184,7 @@ fn addr_at(packet: &[u8], v4_offset: usize, v6_offset: usize) -> Result<IpAddr, 
 // Byte 9: protocol
 // Bytes 12-15: source address
 // Bytes 16-19: destination address
-fn parse_v4(packet: &[u8]) -> Result<IpPacketInfo, ParseError> {
+fn parse_v4(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, ParseError> {
     if packet.len() < 20 {
         return Err(ParseError::TooShort);
     }
@@ -191,6 +196,10 @@ fn parse_v4(packet: &[u8]) -> Result<IpPacketInfo, ParseError> {
     let header_len = (ihl as usize) * 4;
     if packet.len() < header_len {
         return Err(ParseError::Truncated);
+    }
+
+    if require_safe_routing && !safe_v4_options(packet, header_len) {
+        return Err(ParseError::UnsafeRouting);
     }
 
     let total_len = u16::from_be_bytes([packet[2], packet[3]]);
@@ -213,9 +222,13 @@ fn parse_v4(packet: &[u8]) -> Result<IpPacketInfo, ParseError> {
 // Byte 6: next header
 // Bytes 8-23: source address (16 bytes)
 // Bytes 24-39: destination address (16 bytes)
-fn parse_v6(packet: &[u8]) -> Result<IpPacketInfo, ParseError> {
+fn parse_v6(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, ParseError> {
     if packet.len() < 40 {
         return Err(ParseError::TooShort);
+    }
+
+    if require_safe_routing && !safe_v6_extensions(packet) {
+        return Err(ParseError::UnsafeRouting);
     }
 
     let payload_len = u16::from_be_bytes([packet[4], packet[5]]);

@@ -291,7 +291,8 @@ The complete production unsafe inventory is intentionally small:
 | `src/net/quic.rs` | socket setup, `recvmmsg`/`sendmmsg`, sockaddr and ancillary-data layouts | Counts are clamped to fixed arrays; raw pointers refer to live per-call storage; address/control lengths are checked before typed reads |
 | `src/net/target_udp.rs` | `recvmmsg`/`sendmmsg` and UDP GSO ancillary data | Public batching wrappers are safe; only the private syscall receives raw interior pointers; payload and result counts are clamped |
 | `src/server/tls.rs` | two BoringSSL context/connection setters | Pointers come from live safe wrappers; BoringSSL copies bounded context bytes or changes one context flag without retaining ownership |
-| `src/config_edit.rs` | terminal attributes, ownership, and advisory file locks | Every descriptor is owned and live; initialized `termios` is restored by an RAII guard |
+| `src/crypto.rs` | BoringSSL AES-GCM initialization, sealing, and opening | The key owns its context. Concurrent operations only read initialized state, and every slice stays live for the call. |
+| `src/cli/config_edit/prompt.rs`, `src/cli/config_edit/atomic_file.rs` | terminal attributes, ownership, and advisory file locks | Each descriptor stays live for the call. An RAII guard restores the initialized `termios`. |
 
 Linux batching constructs `mmsghdr`, `iovec`, socket-address, and control
 message arrays that contain raw pointers. They are rebuilt per syscall, point

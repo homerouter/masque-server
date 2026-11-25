@@ -2,11 +2,13 @@
 //!
 //! Packet-path instrumentation is deliberately batch based: one receive or
 //! send batch updates a small fixed set of atomics, regardless of how many UDP
-//! datagrams it contains. Scraping takes a read lock only over the immutable
-//! listener list; shards never take that lock while serving traffic.
+//! datagrams it contains. Scraping takes a read lock only once per scrape over
+//! the immutable listener list; shards never take that lock while serving
+//! traffic.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +18,52 @@ const RELAXED: Ordering = Ordering::Relaxed;
 /// not ready. The normal heartbeat is once per second, leaving enough margin
 /// for scheduler jitter without hiding a genuinely stuck shard.
 const SHARD_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// Protocol index for typed per-tunnel active gauges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum TunnelProtocol {
+    Tcp = 0,
+    Udp = 1,
+    Ip = 2,
+}
+
+impl TunnelProtocol {
+    const ALL: [Self; 3] = [Self::Tcp, Self::Udp, Self::Ip];
+
+    #[inline]
+    pub(crate) const fn as_index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Ip => "ip",
+        }
+    }
+}
+
+/// Cache-line isolation wrapper for counters written from background tasks or
+/// peer shards so they do not false-share with the owning shard's hot loop.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Process-wide metrics and readiness state.
 pub(crate) struct Metrics {
@@ -122,11 +170,16 @@ impl Metrics {
         if !self.ready.load(Ordering::Acquire) {
             return false;
         }
-
-        let stale_after = SHARD_STALE_AFTER.as_millis() as u64;
-        self.listeners
+        let listeners = self
+            .listeners
             .read()
-            .expect("metrics listener list poisoned")
+            .expect("metrics listener list poisoned");
+        Self::all_heartbeats_current(&listeners, now_millis)
+    }
+
+    fn all_heartbeats_current(listeners: &[ListenerMetrics], now_millis: u64) -> bool {
+        let stale_after = SHARD_STALE_AFTER.as_millis() as u64;
+        listeners
             .iter()
             .flat_map(|listener| &listener.shards)
             .all(|shard| {
@@ -169,8 +222,17 @@ impl Metrics {
         self.forced_shutdowns.store(1, RELAXED);
     }
 
-    /// Render a self-contained Prometheus text response.
+    /// Render a self-contained Prometheus text response with a single listener lock.
     pub(crate) fn render(&self) -> String {
+        let now_millis = self.elapsed_millis();
+        let listeners = self
+            .listeners
+            .read()
+            .expect("metrics listener list poisoned");
+        let ready = self.ready.load(Ordering::Acquire)
+            && Self::all_heartbeats_current(&listeners, now_millis);
+        let connect_ip_ready = self.connect_ip_available && ready;
+
         let mut out = String::with_capacity(8 * 1024);
         metric_header(
             &mut out,
@@ -191,7 +253,7 @@ impl Metrics {
             "Whether proxy startup is complete and every shard heartbeat is current.",
             "gauge",
         );
-        writeln!(out, "masque_server_ready {}", u8::from(self.is_ready())).unwrap();
+        writeln!(out, "masque_server_ready {}", u8::from(ready)).unwrap();
 
         for (name, help, value) in [
             (
@@ -207,7 +269,7 @@ impl Metrics {
             (
                 "masque_connect_ip_ready",
                 "Whether local CONNECT-IP capability is available and the server is ready; not an egress probe.",
-                self.is_connect_ip_ready(),
+                connect_ip_ready,
             ),
         ] {
             metric_header(&mut out, name, help, "gauge");
@@ -289,12 +351,7 @@ impl Metrics {
         )
         .unwrap();
 
-        let now_millis = self.elapsed_millis();
-        let listeners = self
-            .listeners
-            .read()
-            .expect("metrics listener list poisoned");
-        render_listener_headers(&mut out);
+        out.push_str(LISTENER_METRIC_HEADERS);
         for listener in listeners.iter() {
             listener.render(&mut out, now_millis);
         }
@@ -365,7 +422,6 @@ impl ListenerMetrics {
                 ("receive", shard.quic_udp_recv_buffer_bytes.load(RELAXED)),
                 ("send", shard.quic_udp_send_buffer_bytes.load(RELAXED)),
             ] {
-                // No UDP buffer gauge for HTTP/2 or failed readback.
                 if bytes > 0 {
                     writeln!(
                         out,
@@ -413,25 +469,32 @@ impl ListenerMetrics {
             label,
             self.sum(|shard| &shard.connections_accepted),
         );
-        writeln!(
-            out,
-            "masque_connections_rejected_total{{{label},reason=\"limit\"}} {}",
-            self.sum(|shard| &shard.connections_rejected_limit)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "masque_connections_rejected_total{{{label},reason=\"source_limit\"}} {}",
-            self.sum(|shard| &shard.connections_rejected_source_limit)
-        )
-        .unwrap();
+        for (reason, field) in [
+            (
+                "limit",
+                (|shard: &ShardMetrics| &shard.connections_rejected_limit)
+                    as fn(&ShardMetrics) -> &AtomicU64,
+            ),
+            ("source_limit", |shard| {
+                &shard.connections_rejected_source_limit
+            }),
+        ] {
+            writeln!(
+                out,
+                "masque_connections_rejected_total{{{label},reason=\"{reason}\"}} {}",
+                self.sum(field)
+            )
+            .unwrap();
+        }
         for (name, field) in [
             (
                 "masque_auth_cache_hits_total",
-                (|shard: &ShardMetrics| &shard.auth_cache_hits) as fn(&ShardMetrics) -> &AtomicU64,
+                (|shard: &ShardMetrics| &*shard.auth_cache_hits) as fn(&ShardMetrics) -> &AtomicU64,
             ),
-            ("masque_auth_coalesced_total", |shard| &shard.auth_coalesced),
-            ("masque_auth_argon2_total", |shard| &shard.auth_argon2),
+            ("masque_auth_coalesced_total", |shard| {
+                &*shard.auth_coalesced
+            }),
+            ("masque_auth_argon2_total", |shard| &*shard.auth_argon2),
         ] {
             render_value(out, name, label, self.sum(field));
         }
@@ -479,24 +542,18 @@ impl ListenerMetrics {
             self.sum(|shard| &shard.quic_migration_source_limit)
         )
         .unwrap();
-        render_value(
-            out,
-            "masque_quic_cross_shard_forwarded_packets_total",
-            label,
-            self.sum(|shard| &shard.quic_cross_shard_forwarded_packets),
-        );
-        render_value(
-            out,
-            "masque_quic_cross_shard_forwarded_bytes_total",
-            label,
-            self.sum(|shard| &shard.quic_cross_shard_forwarded_bytes),
-        );
         for (name, field) in [
             (
-                "masque_quic_receive_batches_total",
-                (|shard: &ShardMetrics| &shard.quic_receive_batches)
+                "masque_quic_cross_shard_forwarded_packets_total",
+                (|shard: &ShardMetrics| &*shard.quic_cross_shard_forwarded_packets)
                     as fn(&ShardMetrics) -> &AtomicU64,
             ),
+            ("masque_quic_cross_shard_forwarded_bytes_total", |shard| {
+                &*shard.quic_cross_shard_forwarded_bytes
+            }),
+            ("masque_quic_receive_batches_total", |shard| {
+                &shard.quic_receive_batches
+            }),
             ("masque_quic_receive_packets_total", |shard| {
                 &shard.quic_receive_packets
             }),
@@ -524,7 +581,9 @@ impl ListenerMetrics {
         ] {
             render_value(out, name, label, self.sum(field));
         }
-        for (index, protocol) in ["tcp", "udp", "ip"].into_iter().enumerate() {
+        for protocol in TunnelProtocol::ALL {
+            let index = protocol.as_index();
+            let name = protocol.as_str();
             let value = self
                 .shards
                 .iter()
@@ -532,7 +591,7 @@ impl ListenerMetrics {
                 .sum::<u64>();
             writeln!(
                 out,
-                "masque_tunnels_active{{{label},protocol=\"{protocol}\"}} {value}"
+                "masque_tunnels_active{{{label},protocol=\"{name}\"}} {value}"
             )
             .unwrap();
             let maximum = self
@@ -542,17 +601,17 @@ impl ListenerMetrics {
                 .sum::<u64>();
             writeln!(
                 out,
-                "masque_tunnels_active_max{{{label},protocol=\"{protocol}\"}} {maximum}"
+                "masque_tunnels_active_max{{{label},protocol=\"{name}\"}} {maximum}"
             )
             .unwrap();
         }
         for (result, field) in [
             (
                 "success",
-                (|shard: &ShardMetrics| &shard.auth_success) as fn(&ShardMetrics) -> &AtomicU64,
+                (|shard: &ShardMetrics| &*shard.auth_success) as fn(&ShardMetrics) -> &AtomicU64,
             ),
-            ("failure", |shard| &shard.auth_failure),
-            ("overloaded", |shard| &shard.auth_overloaded),
+            ("failure", |shard| &*shard.auth_failure),
+            ("overloaded", |shard| &*shard.auth_overloaded),
         ] {
             writeln!(
                 out,
@@ -561,38 +620,25 @@ impl ListenerMetrics {
             )
             .unwrap();
         }
-        render_value(
-            out,
-            "masque_auth_pending",
-            label,
-            self.sum(|shard| &shard.auth_pending),
-        );
-        render_value(
-            out,
-            "masque_auth_pending_max",
-            label,
-            self.sum(|shard| &shard.auth_pending_max),
-        );
-        render_value(
-            out,
-            "masque_auth_running",
-            label,
-            self.sum(|shard| &shard.auth_running),
-        );
-        render_value(
-            out,
-            "masque_auth_running_max",
-            label,
-            self.sum(|shard| &shard.auth_running_max),
-        );
+        for (name, field) in [
+            (
+                "masque_auth_pending",
+                (|shard: &ShardMetrics| &*shard.auth_pending) as fn(&ShardMetrics) -> &AtomicU64,
+            ),
+            ("masque_auth_pending_max", |shard| &*shard.auth_pending_max),
+            ("masque_auth_running", |shard| &*shard.auth_running),
+            ("masque_auth_running_max", |shard| &*shard.auth_running_max),
+        ] {
+            render_value(out, name, label, self.sum(field));
+        }
         for (reason, field) in [
             (
                 "shard_queue",
-                (|shard: &ShardMetrics| &shard.dropped_shard_queue)
+                (|shard: &ShardMetrics| &*shard.dropped_shard_queue)
                     as fn(&ShardMetrics) -> &AtomicU64,
             ),
             ("datagram_queue", |shard| &shard.dropped_datagram_queue),
-            ("tun_queue", |shard| &shard.dropped_tun_queue),
+            ("tun_queue", |shard| &*shard.dropped_tun_queue),
         ] {
             writeln!(
                 out,
@@ -604,121 +650,96 @@ impl ListenerMetrics {
     }
 }
 
-/// Write-only counters owned by one shard.
-///
-/// Keeping a separate allocation per shard prevents high-throughput listeners
-/// from bouncing one shared atomic cache line between event-loop cores. Only a
-/// scrape reads across these allocations.
-pub(crate) struct ShardMetrics {
-    enabled: bool,
-    /// Monotonic process-relative timestamp. Updated once per second even when
-    /// Prometheus metrics are disabled because readiness and systemd watchdog
-    /// supervision depend on it.
-    last_heartbeat_millis: AtomicU64,
-    event_loop_lag_micros: AtomicU64,
-    event_loop_lag_max_micros: AtomicU64,
-    quic_udp_gso_enabled: AtomicBool,
-    quic_udp_gro_enabled: AtomicBool,
-    quic_udp_recv_buffer_bytes: AtomicU64,
-    quic_udp_send_buffer_bytes: AtomicU64,
-    connections_active: AtomicU64,
-    connections_active_max: AtomicU64,
-    connections_accepted: AtomicU64,
-    connections_rejected_limit: AtomicU64,
-    connections_rejected_source_limit: AtomicU64,
-    quic_retries_sent: AtomicU64,
-    quic_retries_invalid: AtomicU64,
-    quic_path_new: AtomicU64,
-    quic_path_validated: AtomicU64,
-    quic_path_failed_validation: AtomicU64,
-    quic_path_closed: AtomicU64,
-    quic_path_reused_source_cid: AtomicU64,
-    quic_path_peer_migrated: AtomicU64,
-    quic_path_pmtu_updated: AtomicU64,
-    quic_migration_source_limit: AtomicU64,
-    quic_cross_shard_forwarded_packets: AtomicU64,
-    quic_cross_shard_forwarded_bytes: AtomicU64,
-    quic_receive_batches: AtomicU64,
-    quic_receive_packets: AtomicU64,
-    quic_receive_bytes: AtomicU64,
-    quic_send_batches: AtomicU64,
-    quic_send_packets: AtomicU64,
-    quic_send_bytes: AtomicU64,
-    tcp_relay_batches: AtomicU64,
-    tcp_relay_events: AtomicU64,
-    tcp_relay_bytes: AtomicU64,
-    tunnels_active: [AtomicU64; 3],
-    tunnels_active_max: [AtomicU64; 3],
-    auth_cache_hits: AtomicU64,
-    auth_coalesced: AtomicU64,
-    auth_argon2: AtomicU64,
-    auth_success: AtomicU64,
-    auth_failure: AtomicU64,
-    auth_overloaded: AtomicU64,
-    auth_pending: AtomicU64,
-    auth_pending_max: AtomicU64,
-    auth_running: AtomicU64,
-    auth_running_max: AtomicU64,
-    dropped_shard_queue: AtomicU64,
-    dropped_datagram_queue: AtomicU64,
-    dropped_tun_queue: AtomicU64,
+macro_rules! define_shard_metrics {
+    (
+        local: [ $($local:ident),* $(,)? ],
+        padded: [ $($padded:ident),* $(,)? ],
+    ) => {
+        /// Write-only counters owned by one shard.
+        ///
+        /// Keeping a separate allocation per shard prevents high-throughput
+        /// listeners from bouncing one shared atomic cache line between
+        /// event-loop cores; cross-thread fields are cache-line padded.
+        pub(crate) struct ShardMetrics {
+            enabled: bool,
+            /// Monotonic process-relative timestamp updated once per second.
+            last_heartbeat_millis: CachePadded<AtomicU64>,
+            quic_udp_gso_enabled: AtomicBool,
+            quic_udp_gro_enabled: AtomicBool,
+            tunnels_active: [AtomicU64; 3],
+            tunnels_active_max: [AtomicU64; 3],
+            $( $local: AtomicU64, )*
+            $( $padded: CachePadded<AtomicU64>, )*
+        }
+
+        impl ShardMetrics {
+            fn new(enabled: bool, now_millis: u64, udp_gso: bool, udp_gro: bool) -> Self {
+                Self {
+                    enabled,
+                    last_heartbeat_millis: CachePadded::new(AtomicU64::new(now_millis)),
+                    quic_udp_gso_enabled: AtomicBool::new(udp_gso),
+                    quic_udp_gro_enabled: AtomicBool::new(udp_gro),
+                    tunnels_active: std::array::from_fn(|_| AtomicU64::new(0)),
+                    tunnels_active_max: std::array::from_fn(|_| AtomicU64::new(0)),
+                    $( $local: AtomicU64::new(0), )*
+                    $( $padded: CachePadded::new(AtomicU64::new(0)), )*
+                }
+            }
+        }
+    };
+}
+
+define_shard_metrics! {
+    local: [
+        event_loop_lag_micros,
+        event_loop_lag_max_micros,
+        quic_udp_recv_buffer_bytes,
+        quic_udp_send_buffer_bytes,
+        connections_active,
+        connections_active_max,
+        connections_accepted,
+        connections_rejected_limit,
+        connections_rejected_source_limit,
+        quic_retries_sent,
+        quic_retries_invalid,
+        quic_path_new,
+        quic_path_validated,
+        quic_path_failed_validation,
+        quic_path_closed,
+        quic_path_reused_source_cid,
+        quic_path_peer_migrated,
+        quic_path_pmtu_updated,
+        quic_migration_source_limit,
+        quic_receive_batches,
+        quic_receive_packets,
+        quic_receive_bytes,
+        quic_send_batches,
+        quic_send_packets,
+        quic_send_bytes,
+        tcp_relay_batches,
+        tcp_relay_events,
+        tcp_relay_bytes,
+        dropped_datagram_queue,
+    ],
+    padded: [
+        quic_cross_shard_forwarded_packets,
+        quic_cross_shard_forwarded_bytes,
+        auth_cache_hits,
+        auth_coalesced,
+        auth_argon2,
+        auth_success,
+        auth_failure,
+        auth_overloaded,
+        auth_pending,
+        auth_pending_max,
+        auth_running,
+        auth_running_max,
+        dropped_shard_queue,
+        dropped_tun_queue,
+    ],
 }
 
 impl ShardMetrics {
-    fn new(enabled: bool, now_millis: u64, udp_gso: bool, udp_gro: bool) -> Self {
-        Self {
-            enabled,
-            last_heartbeat_millis: AtomicU64::new(now_millis),
-            event_loop_lag_micros: AtomicU64::new(0),
-            event_loop_lag_max_micros: AtomicU64::new(0),
-            quic_udp_gso_enabled: AtomicBool::new(udp_gso),
-            quic_udp_gro_enabled: AtomicBool::new(udp_gro),
-            quic_udp_recv_buffer_bytes: AtomicU64::new(0),
-            quic_udp_send_buffer_bytes: AtomicU64::new(0),
-            connections_active: AtomicU64::new(0),
-            connections_active_max: AtomicU64::new(0),
-            connections_accepted: AtomicU64::new(0),
-            connections_rejected_limit: AtomicU64::new(0),
-            connections_rejected_source_limit: AtomicU64::new(0),
-            quic_retries_sent: AtomicU64::new(0),
-            quic_retries_invalid: AtomicU64::new(0),
-            quic_path_new: AtomicU64::new(0),
-            quic_path_validated: AtomicU64::new(0),
-            quic_path_failed_validation: AtomicU64::new(0),
-            quic_path_closed: AtomicU64::new(0),
-            quic_path_reused_source_cid: AtomicU64::new(0),
-            quic_path_peer_migrated: AtomicU64::new(0),
-            quic_path_pmtu_updated: AtomicU64::new(0),
-            quic_migration_source_limit: AtomicU64::new(0),
-            quic_cross_shard_forwarded_packets: AtomicU64::new(0),
-            quic_cross_shard_forwarded_bytes: AtomicU64::new(0),
-            quic_receive_batches: AtomicU64::new(0),
-            quic_receive_packets: AtomicU64::new(0),
-            quic_receive_bytes: AtomicU64::new(0),
-            quic_send_batches: AtomicU64::new(0),
-            quic_send_packets: AtomicU64::new(0),
-            quic_send_bytes: AtomicU64::new(0),
-            tcp_relay_batches: AtomicU64::new(0),
-            tcp_relay_events: AtomicU64::new(0),
-            tcp_relay_bytes: AtomicU64::new(0),
-            tunnels_active: std::array::from_fn(|_| AtomicU64::new(0)),
-            tunnels_active_max: std::array::from_fn(|_| AtomicU64::new(0)),
-            auth_cache_hits: AtomicU64::new(0),
-            auth_coalesced: AtomicU64::new(0),
-            auth_argon2: AtomicU64::new(0),
-            auth_success: AtomicU64::new(0),
-            auth_failure: AtomicU64::new(0),
-            auth_overloaded: AtomicU64::new(0),
-            auth_pending: AtomicU64::new(0),
-            auth_pending_max: AtomicU64::new(0),
-            auth_running: AtomicU64::new(0),
-            auth_running_max: AtomicU64::new(0),
-            dropped_shard_queue: AtomicU64::new(0),
-            dropped_datagram_queue: AtomicU64::new(0),
-            dropped_tun_queue: AtomicU64::new(0),
-        }
-    }
-
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
@@ -880,18 +901,16 @@ impl ShardMetrics {
 
     /// Record one independently managed tunnel, used by transports whose
     /// streams run as Tokio tasks rather than inside a shard-owned map.
-    pub(crate) fn tunnel_opened(&self, protocol_index: usize) {
+    pub(crate) fn tunnel_opened(&self, protocol: TunnelProtocol) {
         if self.enabled {
-            increment_with_high_water(
-                &self.tunnels_active[protocol_index],
-                &self.tunnels_active_max[protocol_index],
-            );
+            let index = protocol.as_index();
+            increment_with_high_water(&self.tunnels_active[index], &self.tunnels_active_max[index]);
         }
     }
 
-    pub(crate) fn tunnel_closed(&self, protocol_index: usize) {
+    pub(crate) fn tunnel_closed(&self, protocol: TunnelProtocol) {
         if self.enabled {
-            subtract(&self.tunnels_active[protocol_index], 1);
+            subtract(&self.tunnels_active[protocol.as_index()], 1);
         }
     }
 
@@ -914,24 +933,21 @@ impl ShardMetrics {
     }
 
     pub(crate) fn record_auth_success(&self) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.auth_success.fetch_add(1, RELAXED);
         }
-        self.auth_success.fetch_add(1, RELAXED);
     }
 
     pub(crate) fn record_auth_failure(&self) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.auth_failure.fetch_add(1, RELAXED);
         }
-        self.auth_failure.fetch_add(1, RELAXED);
     }
 
     pub(crate) fn record_auth_overloaded(&self) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.auth_overloaded.fetch_add(1, RELAXED);
         }
-        self.auth_overloaded.fetch_add(1, RELAXED);
     }
 
     pub(crate) fn auth_pending_guard(self: &Arc<Self>) -> GaugeGuard {
@@ -957,11 +973,11 @@ impl ShardMetrics {
             .fetch_add(packets as u64, RELAXED);
     }
 
-    pub(crate) fn record_tun_queue_drop(&self) {
-        if !self.enabled {
+    pub(crate) fn record_tun_queue_drop(&self, packets: usize) {
+        if !self.enabled || packets == 0 {
             return;
         }
-        self.dropped_tun_queue.fetch_add(1, RELAXED);
+        self.dropped_tun_queue.fetch_add(packets as u64, RELAXED);
     }
 }
 
@@ -1035,192 +1051,194 @@ fn metric_header(out: &mut String, name: &str, help: &str, kind: &str) {
     writeln!(out, "# TYPE {name} {kind}").unwrap();
 }
 
-fn render_listener_headers(out: &mut String) {
-    for (name, help, kind) in [
-        (
-            "masque_listener_shards",
-            "Configured event-loop shards.",
-            "gauge",
-        ),
-        (
-            "masque_shard_heartbeat_age_seconds",
-            "Seconds since a proxy shard last completed its event-loop heartbeat.",
-            "gauge",
-        ),
-        (
-            "masque_quic_udp_gso_enabled",
-            "Whether the listener's Linux QUIC send socket is using UDP GSO.",
-            "gauge",
-        ),
-        (
-            "masque_quic_udp_gro_enabled",
-            "Whether the listener's Linux QUIC receive socket is using UDP GRO.",
-            "gauge",
-        ),
-        (
-            "masque_quic_udp_socket_buffer_bytes",
-            "QUIC shard socket buffer size reported by the OS, including Linux's doubled accounting allowance.",
-            "gauge",
-        ),
-        (
-            "masque_event_loop_lag_seconds",
-            "Delay of the latest scheduled proxy-shard heartbeat.",
-            "gauge",
-        ),
-        (
-            "masque_event_loop_lag_max_seconds",
-            "Largest scheduled proxy-shard heartbeat delay since process start.",
-            "gauge",
-        ),
-        (
-            "masque_connections_active",
-            "Currently active HTTP transport connections.",
-            "gauge",
-        ),
-        (
-            "masque_connections_active_max",
-            "Largest active HTTP transport connection count since process start.",
-            "gauge",
-        ),
-        (
-            "masque_connections_accepted_total",
-            "Accepted HTTP transport connections.",
-            "counter",
-        ),
-        (
-            "masque_connections_rejected_total",
-            "Rejected HTTP transport connection attempts.",
-            "counter",
-        ),
-        (
-            "masque_quic_retries_total",
-            "QUIC Retry packets sent and invalid Retry tokens received.",
-            "counter",
-        ),
-        (
-            "masque_quic_path_events_total",
-            "QUIC peer-path discovery, validation, and migration events.",
-            "counter",
-        ),
-        (
-            "masque_quic_path_migrations_rejected_total",
-            "Validated QUIC peer migrations rejected by a resource bound.",
-            "counter",
-        ),
-        (
-            "masque_quic_cross_shard_forwarded_packets_total",
-            "QUIC packets forwarded to the shard that owns their connection ID.",
-            "counter",
-        ),
-        (
-            "masque_quic_cross_shard_forwarded_bytes_total",
-            "QUIC bytes forwarded to the shard that owns their connection ID.",
-            "counter",
-        ),
-        (
-            "masque_quic_receive_batches_total",
-            "Kernel receive batches containing QUIC packets.",
-            "counter",
-        ),
-        (
-            "masque_quic_receive_packets_total",
-            "QUIC UDP datagrams received from the network.",
-            "counter",
-        ),
-        (
-            "masque_quic_receive_bytes_total",
-            "QUIC UDP bytes received from the network.",
-            "counter",
-        ),
-        (
-            "masque_quic_send_batches_total",
-            "Kernel send batches containing QUIC packets.",
-            "counter",
-        ),
-        (
-            "masque_quic_send_packets_total",
-            "QUIC UDP datagrams sent to the network.",
-            "counter",
-        ),
-        (
-            "masque_quic_send_bytes_total",
-            "QUIC UDP bytes sent to the network.",
-            "counter",
-        ),
-        (
-            "masque_tcp_relay_batches_total",
-            "Event-loop rounds that consumed target TCP relay events.",
-            "counter",
-        ),
-        (
-            "masque_tcp_relay_events_total",
-            "Target TCP relay events consumed by proxy shards.",
-            "counter",
-        ),
-        (
-            "masque_tcp_relay_bytes_total",
-            "Target TCP response bytes handed to proxy shards.",
-            "counter",
-        ),
-        (
-            "masque_tunnels_active",
-            "Currently active CONNECT tunnels by protocol.",
-            "gauge",
-        ),
-        (
-            "masque_tunnels_active_max",
-            "Largest active CONNECT tunnel count by protocol since process start.",
-            "gauge",
-        ),
-        (
-            "masque_auth_attempts_total",
-            "Completed or load-shed authentication attempts.",
-            "counter",
-        ),
-        (
-            "masque_auth_cache_hits_total",
-            "Basic requests accepted using a current successful password cache entry.",
-            "counter",
-        ),
-        (
-            "masque_auth_coalesced_total",
-            "Basic requests joining an identical in-flight password verification.",
-            "counter",
-        ),
-        (
-            "masque_auth_argon2_total",
-            "Argon2 password verification calls actually started.",
-            "counter",
-        ),
-        (
-            "masque_auth_pending",
-            "Basic authentication requests admitted but not completed.",
-            "gauge",
-        ),
-        (
-            "masque_auth_pending_max",
-            "Largest pending Basic authentication count since process start.",
-            "gauge",
-        ),
-        (
-            "masque_auth_running",
-            "Argon2 password verifications currently executing.",
-            "gauge",
-        ),
-        (
-            "masque_auth_running_max",
-            "Largest concurrent Argon2 verification count since process start.",
-            "gauge",
-        ),
-        (
-            "masque_packets_dropped_total",
-            "Packets dropped by bounded internal queues.",
-            "counter",
-        ),
-    ] {
-        metric_header(out, name, help, kind);
-    }
+macro_rules! prometheus_headers {
+    ($(($name:literal, $help:literal, $kind:literal)),* $(,)?) => {
+        concat!($( "# HELP ", $name, " ", $help, "\n# TYPE ", $name, " ", $kind, "\n" ),*)
+    };
 }
+
+const LISTENER_METRIC_HEADERS: &str = prometheus_headers![
+    (
+        "masque_listener_shards",
+        "Configured event-loop shards.",
+        "gauge"
+    ),
+    (
+        "masque_shard_heartbeat_age_seconds",
+        "Seconds since a proxy shard last completed its event-loop heartbeat.",
+        "gauge"
+    ),
+    (
+        "masque_quic_udp_gso_enabled",
+        "Whether the listener's Linux QUIC send socket is using UDP GSO.",
+        "gauge"
+    ),
+    (
+        "masque_quic_udp_gro_enabled",
+        "Whether the listener's Linux QUIC receive socket is using UDP GRO.",
+        "gauge"
+    ),
+    (
+        "masque_quic_udp_socket_buffer_bytes",
+        "QUIC shard socket buffer size reported by the OS, including Linux's doubled accounting allowance.",
+        "gauge"
+    ),
+    (
+        "masque_event_loop_lag_seconds",
+        "Delay of the latest scheduled proxy-shard heartbeat.",
+        "gauge"
+    ),
+    (
+        "masque_event_loop_lag_max_seconds",
+        "Largest scheduled proxy-shard heartbeat delay since process start.",
+        "gauge"
+    ),
+    (
+        "masque_connections_active",
+        "Currently active HTTP transport connections.",
+        "gauge"
+    ),
+    (
+        "masque_connections_active_max",
+        "Largest active HTTP transport connection count since process start.",
+        "gauge"
+    ),
+    (
+        "masque_connections_accepted_total",
+        "Accepted HTTP transport connections.",
+        "counter"
+    ),
+    (
+        "masque_connections_rejected_total",
+        "Rejected HTTP transport connection attempts.",
+        "counter"
+    ),
+    (
+        "masque_quic_retries_total",
+        "QUIC Retry packets sent and invalid Retry tokens received.",
+        "counter"
+    ),
+    (
+        "masque_quic_path_events_total",
+        "QUIC peer-path discovery, validation, and migration events.",
+        "counter"
+    ),
+    (
+        "masque_quic_path_migrations_rejected_total",
+        "Validated QUIC peer migrations rejected by a resource bound.",
+        "counter"
+    ),
+    (
+        "masque_quic_cross_shard_forwarded_packets_total",
+        "QUIC packets forwarded to the shard that owns their connection ID.",
+        "counter"
+    ),
+    (
+        "masque_quic_cross_shard_forwarded_bytes_total",
+        "QUIC bytes forwarded to the shard that owns their connection ID.",
+        "counter"
+    ),
+    (
+        "masque_quic_receive_batches_total",
+        "Kernel receive batches containing QUIC packets.",
+        "counter"
+    ),
+    (
+        "masque_quic_receive_packets_total",
+        "QUIC UDP datagrams received from the network.",
+        "counter"
+    ),
+    (
+        "masque_quic_receive_bytes_total",
+        "QUIC UDP bytes received from the network.",
+        "counter"
+    ),
+    (
+        "masque_quic_send_batches_total",
+        "Kernel send batches containing QUIC packets.",
+        "counter"
+    ),
+    (
+        "masque_quic_send_packets_total",
+        "QUIC UDP datagrams sent to the network.",
+        "counter"
+    ),
+    (
+        "masque_quic_send_bytes_total",
+        "QUIC UDP bytes sent to the network.",
+        "counter"
+    ),
+    (
+        "masque_tcp_relay_batches_total",
+        "Event-loop rounds that consumed target TCP relay events.",
+        "counter"
+    ),
+    (
+        "masque_tcp_relay_events_total",
+        "Target TCP relay events consumed by proxy shards.",
+        "counter"
+    ),
+    (
+        "masque_tcp_relay_bytes_total",
+        "Target TCP response bytes handed to proxy shards.",
+        "counter"
+    ),
+    (
+        "masque_tunnels_active",
+        "Currently active CONNECT tunnels by protocol.",
+        "gauge"
+    ),
+    (
+        "masque_tunnels_active_max",
+        "Largest active CONNECT tunnel count by protocol since process start.",
+        "gauge"
+    ),
+    (
+        "masque_auth_attempts_total",
+        "Completed or load-shed authentication attempts.",
+        "counter"
+    ),
+    (
+        "masque_auth_cache_hits_total",
+        "Basic requests accepted using a current successful password cache entry.",
+        "counter"
+    ),
+    (
+        "masque_auth_coalesced_total",
+        "Basic requests joining an identical in-flight password verification.",
+        "counter"
+    ),
+    (
+        "masque_auth_argon2_total",
+        "Argon2 password verification calls actually started.",
+        "counter"
+    ),
+    (
+        "masque_auth_pending",
+        "Basic authentication requests admitted but not completed.",
+        "gauge"
+    ),
+    (
+        "masque_auth_pending_max",
+        "Largest pending Basic authentication count since process start.",
+        "gauge"
+    ),
+    (
+        "masque_auth_running",
+        "Argon2 password verifications currently executing.",
+        "gauge"
+    ),
+    (
+        "masque_auth_running_max",
+        "Largest concurrent Argon2 verification count since process start.",
+        "gauge"
+    ),
+    (
+        "masque_packets_dropped_total",
+        "Packets dropped by bounded internal queues.",
+        "counter"
+    ),
+];
 
 fn escape_label(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());

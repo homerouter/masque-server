@@ -1,22 +1,17 @@
 //! End-to-end coverage for the HTTP/2 compatibility transport.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use boring::asn1::Asn1Time;
-use boring::bn::BigNum;
-use boring::ec::{EcGroup, EcKey};
-use boring::hash::MessageDigest;
-use boring::nid::Nid;
 use boring::pkey::{PKey, Private};
 use boring::ssl::{
     SslConnector, SslFiletype, SslMethod, SslSession, SslSessionCacheMode, SslVerifyMode,
 };
-use boring::x509::{X509, X509Builder, X509NameBuilder};
+use boring::x509::X509;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +21,9 @@ use masque::capsule::decoder::CapsuleDecoder;
 use masque::capsule::{CapsuleFrame, IpAddress, encoder};
 use masque::config::{AuthMode, BasicUser, ClientEntry, ListenerTransport, ServerConfig};
 use masque::server::Server;
+
+#[path = "support/mod.rs"]
+mod support;
 
 #[path = "support/ech.rs"]
 mod ech;
@@ -43,73 +41,35 @@ mod timeouts;
 #[path = "http2_connect/udp_capsules.rs"]
 mod udp_capsules;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 static SIGHUP_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 struct TestFiles {
-    directory: PathBuf,
+    directory: support::TempDir,
     cert: PathBuf,
     key: PathBuf,
 }
 
 impl TestFiles {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "masque-http2-test-{}-{nonce}-{sequence}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-
-        let key = p256_key();
-        let cert = self_signed(&key);
-        let cert_path = directory.join("server.crt");
-        let key_path = directory.join("server.key");
-        std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
-        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        let directory = support::TempDir::new("masque-http2-test");
+        let (cert, key, _) =
+            support::write_ec_identity(directory.path(), "server", Some("localhost"), true);
         Self {
             directory,
-            cert: cert_path,
-            key: key_path,
+            cert,
+            key,
         }
     }
 }
 
-impl Drop for TestFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
-
 fn p256_key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    support::p256_key()
 }
 
 fn self_signed(key: &PKey<Private>) -> boring::x509::X509 {
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "localhost").unwrap();
-    let name = name.build();
-
-    let mut cert = X509Builder::new().unwrap();
-    cert.set_version(2).unwrap();
-    cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-        .unwrap();
-    cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_pubkey(key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    cert.sign(key, MessageDigest::sha256()).unwrap();
-    cert.build()
+    support::self_signed_cert(key, Some("localhost"), 1)
 }
 
 fn http2_config(files: &TestFiles) -> ServerConfig {

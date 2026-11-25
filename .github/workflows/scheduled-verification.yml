@@ -98,6 +98,13 @@ jobs:
           --test client_cert_connect_ip
           session_tickets_never_enable_zero_rtt_connect_requests
 
+      - name: Check validated migration preserves source admission
+        run: >-
+          cargo +nightly test -Zbuild-std
+          --target x86_64-unknown-linux-gnu --locked
+          --test client_cert_connect_ip
+          migration_to_a_full_source_is_closed
+
       - name: Pressure authentication, streams, datagrams, and half-open peers
         run: >-
           cargo +nightly test -Zbuild-std
@@ -136,6 +143,38 @@ jobs:
       - name: Run Docker CONNECT-IP E2E
         run: scripts/e2e-test.sh
 
+      - name: Exercise isolated TUN with and without offload
+        shell: bash
+        run: |
+          cargo build --release --locked -p masque-server -p masque-probe
+          for offload in 0 1; do
+            sudo -n env MASQUE_TEST_BIN_DIR="$PWD/target/release" \
+              MASQUE_IP_TEST_TUN_OFFLOAD="$offload" tests/connect-ip-policy.sh
+          done
+          test_bins=$(mktemp -d)
+          trap 'rm -rf -- "$test_bins"' EXIT
+          cargo test --locked --release --test http2_connect --test client_cert_connect_ip \
+            --no-run --message-format=json >"$test_bins/artifacts.jsonl"
+          python3 - "$test_bins" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          directory = Path(sys.argv[1])
+          expected = {"http2_connect", "client_cert_connect_ip"}
+          for line in (directory / "artifacts.jsonl").read_text().splitlines():
+              artifact = json.loads(line)
+              if artifact.get("reason") == "compiler-artifact" and artifact.get("executable"):
+                  name = artifact["target"]["name"]
+                  if name in expected:
+                      (directory / name).symlink_to(Path(artifact["executable"]).resolve())
+                      expected.remove(name)
+          if expected:
+              raise SystemExit("Missing expected CONNECT-IP test executables")
+          PY
+          sudo -n env MASQUE_TEST_BIN_DIR="$test_bins" tests/connect-ip-fragments.sh
+          sudo -n env MASQUE_TEST_BIN_DIR="$test_bins" tests/connect-ip-fin.sh
+
       - name: Exercise HTTP/2, HTTP/3, and QUIC Retry
         env:
           MASQUE_BENCH_MODE: smoke
@@ -162,8 +201,22 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 
+      - name: Restore fuzz build and coverage corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            fuzz/target
+            fuzz/corpus
+          key: fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.lock') }}-
+            fuzz-${{ runner.os }}-
+
       - name: Fuzz public protocol parsers
         run: cargo +nightly fuzz run protocol_parsers -- -max_total_time=180
 
       - name: Fuzz initial HTTP/3 request fields
         run: cargo +nightly fuzz run http3_request_headers -- -max_total_time=60
+
+      - name: Fuzz TOML configuration and ECH bundles
+        run: cargo +nightly fuzz run configuration_parsers -- -max_total_time=60

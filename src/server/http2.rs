@@ -223,7 +223,7 @@ pub(super) fn build_acceptor(
         select_next_proto(b"\x02h2", client).ok_or(AlpnError::NOACK)
     });
     if let Some(roster) = client_certs {
-        configure_client_cert_verification(&mut builder, roster);
+        configure_client_cert_verification(&mut builder, roster, true)?;
     }
     Ok(builder.build())
 }

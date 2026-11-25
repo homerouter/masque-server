@@ -9,7 +9,7 @@ use h2::server::SendResponse;
 use h2::{Reason, SendStream};
 use http::{Response, StatusCode};
 
-use crate::metrics::ShardMetrics;
+use crate::metrics::{ShardMetrics, TunnelProtocol};
 
 /// Stop waiting for pre-response work when the peer resets the stream.
 pub(super) async fn until_reset<T>(
@@ -84,12 +84,12 @@ impl Activity {
 }
 
 pub(super) async fn wait_until_idle(activity: Arc<Activity>, timeout: Duration) {
-    let check_interval = timeout.min(Duration::from_secs(1));
     loop {
-        tokio::time::sleep(check_interval).await;
-        if activity.idle_for() >= timeout {
+        let remaining = timeout.saturating_sub(activity.idle_for());
+        if remaining.is_zero() {
             return;
         }
+        tokio::time::sleep(remaining).await;
     }
 }
 
@@ -112,21 +112,18 @@ impl Drop for ConnectionMetricsGuard {
 
 pub(super) struct TunnelMetricsGuard {
     metrics: Arc<ShardMetrics>,
-    protocol_index: usize,
+    protocol: TunnelProtocol,
 }
 
 impl TunnelMetricsGuard {
-    pub(super) fn new(metrics: Arc<ShardMetrics>, protocol_index: usize) -> Self {
-        metrics.tunnel_opened(protocol_index);
-        Self {
-            metrics,
-            protocol_index,
-        }
+    pub(super) fn new(metrics: Arc<ShardMetrics>, protocol: TunnelProtocol) -> Self {
+        metrics.tunnel_opened(protocol);
+        Self { metrics, protocol }
     }
 }
 
 impl Drop for TunnelMetricsGuard {
     fn drop(&mut self) {
-        self.metrics.tunnel_closed(self.protocol_index);
+        self.metrics.tunnel_closed(self.protocol);
     }
 }

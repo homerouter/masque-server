@@ -1,5 +1,9 @@
 //! Syntax validation for the initial HTTP/3 request field section.
 
+pub(super) fn accepts_resource_authorization(protocol: Option<&[u8]>) -> bool {
+    protocol == Some(b"connect-ip")
+}
+
 #[derive(Default)]
 pub(super) struct RequestHeaders<'a> {
     pub(super) method: Option<&'a [u8]>,
@@ -66,7 +70,7 @@ impl<'a> RequestHeaders<'a> {
                 // CONNECT-IP token accepts the resource's Authorization header.
                 b"proxy-authorization" | b"authorization"
                     if name == b"proxy-authorization"
-                        || request.protocol == Some(b"connect-ip") =>
+                        || accepts_resource_authorization(request.protocol) =>
                 {
                     request.duplicate_basic_authorization |=
                         request.basic_authorization.replace(value).is_some();

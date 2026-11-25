@@ -28,27 +28,34 @@ BENCH_QUIC_RETRY="${MASQUE_BENCH_QUIC_RETRY:-adaptive}"
 BENCH_CC="${MASQUE_BENCH_CC:-cubic}"
 LOAD_CONNS="${MASQUE_LOAD_CONNS:-}"
 
-# Pick unused loopback ports for each run. Explicit ports are available for
-# controlled environments; a bind collision still fails rather than reusing a
-# service. The kernel can allocate a port again after this preflight closes.
+# Pick unused loopback ports for each run. The server and echo tool can each
+# bind both transports. The kernel can allocate a port again after preflight.
 read -r SERVER_PORT ECHO_PORT HTTP_PORT < <(python3 - <<'PYPORT'
+from contextlib import ExitStack
+import errno
 import socket
-sockets = []
-try:
-    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    tcp.bind(("127.0.0.1", 0))
-    sockets.append(tcp)
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind(("127.0.0.1", tcp.getsockname()[1]))
-    sockets.append(udp)
-    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-        sock = socket.socket(socket.AF_INET, kind)
-        sock.bind(("127.0.0.1", 0))
-        sockets.append(sock)
-    print(tcp.getsockname()[1], sockets[2].getsockname()[1], sockets[3].getsockname()[1])
-finally:
-    for sock in sockets:
-        sock.close()
+
+def reserve_port(reservations, dual_transport):
+    for _ in range(32):
+        with ExitStack() as trial:
+            tcp = trial.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            tcp.bind(("127.0.0.1", 0))
+            address = tcp.getsockname()
+            if dual_transport:
+                udp = trial.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                try:
+                    udp.bind(address)
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+            reservations.enter_context(trial.pop_all())
+            return address[1]
+    raise SystemExit("could not reserve a loopback TCP/UDP benchmark port")
+
+with ExitStack() as reservations:
+    print(reserve_port(reservations, True), reserve_port(reservations, True),
+          reserve_port(reservations, False))
 PYPORT
 )
 SERVER_PORT="${MASQUE_BENCH_SERVER_PORT:-$SERVER_PORT}"
@@ -219,10 +226,9 @@ fi
 
 bash scripts/gen-certs.sh "$BENCH_DIR/certs"
 
-case "${MASQUE_BENCH_VERIFY_TLS:-0}" in
+case "${MASQUE_BENCH_VERIFY_TLS-0}" in
     0) ;;
     1)
-        [ "$BENCH_TRANSPORT" = http3 ] || { echo "TLS verification check requires HTTP/3" >&2; exit 2; }
         export MASQUE_BENCH_CA_CERT="$BENCH_DIR/certs/server.crt"
         export MASQUE_SERVER_NAME="${MASQUE_SERVER_NAME:-server}"
         ;;
@@ -318,6 +324,18 @@ if [ -z "${MASQUE_BENCH_BIN_DIR:-}" ]; then
 fi
 [ -x "$BIN_DIR/masque-e2e" ] || { echo "missing benchmark client executable" >&2; exit 2; }
 [ -x "$SERVER_BIN" ] || { echo "benchmark server is not executable" >&2; exit 2; }
+client_cmd=("$BIN_DIR/masque-e2e")
+echo_cmd=("$BIN_DIR/masque-e2e")
+server_cmd=("$SERVER_BIN")
+http_cmd=(python3)
+if [[ -n "${MASQUE_BENCH_SERVER_CPUS:-}${MASQUE_BENCH_CLIENT_CPUS:-}${MASQUE_BENCH_TARGET_CPUS:-}" ]]; then
+    command -v taskset >/dev/null || { echo "CPU placement requires Linux taskset" >&2; exit 2; }
+    : "${MASQUE_BENCH_SERVER_CPUS:?missing server CPU set}" "${MASQUE_BENCH_CLIENT_CPUS:?missing client CPU set}" "${MASQUE_BENCH_TARGET_CPUS:?missing target CPU set}"
+    client_cmd=(taskset -c "$MASQUE_BENCH_CLIENT_CPUS" "${client_cmd[@]}")
+    echo_cmd=(taskset -c "$MASQUE_BENCH_TARGET_CPUS" "${echo_cmd[@]}")
+    server_cmd=(taskset -c "$MASQUE_BENCH_SERVER_CPUS" "${server_cmd[@]}")
+    http_cmd=(taskset -c "$MASQUE_BENCH_TARGET_CPUS" "${http_cmd[@]}")
+fi
 printf 'BENCH_CONFIG transport=%s cc=%s shards=%s quic_gso=%s quic_gro=%s target_gso=%s load_warm_auth=%s udp_recv_buffer_size=%s udp_send_buffer_size=%s\n' \
     "$BENCH_TRANSPORT" "$BENCH_CC" "$BENCH_SHARDS" "$QUIC_GSO_TOML" "$QUIC_GRO_TOML" "$TARGET_GSO_TOML" "${MASQUE_LOAD_WARM_AUTH:-1}" \
     "${MASQUE_BENCH_UDP_RECV_BUFFER_SIZE:-os_default}" "${MASQUE_BENCH_UDP_SEND_BUFFER_SIZE:-os_default}"
@@ -325,18 +343,40 @@ printf 'BENCH_CONFIG transport=%s cc=%s shards=%s quic_gso=%s quic_gro=%s target
 case "$BENCH_MODE" in
     all|tcp|mixed)
         truncate -s "$TCP_DOWNLOAD_BYTES" "$BENCH_DIR/masque-bench.bin"
-        python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$BENCH_DIR" \
+        "${http_cmd[@]}" -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$BENCH_DIR" \
             >"$BENCH_DIR/http.log" 2>&1 &
         HTTP_PID=$!
         # The direct baseline starts immediately and otherwise races Python's
         # HTTP listener on slower hosts.
-        python3 - "$HTTP_PORT" <<'PYREADY'
+        python3 - "$HTTP_PORT" "$TCP_DOWNLOAD_BYTES" <<'PYREADY'
 import socket, sys, time
 port = int(sys.argv[1])
+blob_bytes = int(sys.argv[2])
+
+def fetch(path):
+    with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
+        sock.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            if len(chunks) < 2:
+                chunks.append(chunk)
+        head = b"".join(chunks).split(b"\r\n", 1)[0]
+        if not head.startswith(b"HTTP/1.") or b" 200 " not in head:
+            raise OSError(f"unexpected HTTP status: {head!r}")
+
 for attempt in range(100):
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-            break
+        fetch("/")
+        # Warm the full standard paired transfer while bounding work for
+        # multi-GiB mixed/download experiments.
+        if blob_bytes <= 512 * 1024**2:
+            fetch("/masque-bench.bin")
+        break
     except OSError:
         time.sleep(0.05)
 else:
@@ -349,14 +389,14 @@ case "$BENCH_MODE" in
     all|smoke|udp|load|mixed)
         MASQUE_ECHO_SERVER_ADDR="127.0.0.1:$ECHO_PORT" \
         RUST_LOG=warn \
-        "$BIN_DIR/masque-e2e" >"$BENCH_DIR/echo.log" 2>&1 &
+        "${echo_cmd[@]}" >"$BENCH_DIR/echo.log" 2>&1 &
         ECHO_PID=$!
         ;;
 esac
 
 RUST_LOG=warn python3 scripts/bench-process.py \
     --pid-file "$BENCH_DIR/server.pid" --result-file "$BENCH_DIR/server-resource.txt" \
-    -- "$SERVER_BIN" --config "$BENCH_DIR/masque.toml" \
+    -- "${server_cmd[@]}" --config "$BENCH_DIR/masque.toml" \
     >"$BENCH_DIR/server.log" 2>&1 &
 SERVER_JOB_PID=$!
 for ((attempt=0; attempt<100; attempt++)); do
@@ -386,7 +426,7 @@ case "$BENCH_MODE" in
             MASQUE_SERVER_ADDR="127.0.0.1:$SERVER_PORT" \
             ECHO_SERVER_ADDR="127.0.0.1:$ECHO_PORT" \
             RUST_LOG=warn \
-            "$BIN_DIR/masque-e2e"
+            "${client_cmd[@]}"
 
             MASQUE_TCP_CHECK=1 \
             MASQUE_BENCH_TRANSPORT="$transport" \
@@ -395,7 +435,7 @@ case "$BENCH_MODE" in
             MASQUE_USERNAME=test \
             MASQUE_PASSWORD=test-password \
             RUST_LOG=warn \
-            "$BIN_DIR/masque-e2e"
+            "${client_cmd[@]}"
 
             MASQUE_UDP_CHECK=1 \
             MASQUE_BENCH_TRANSPORT="$transport" \
@@ -404,7 +444,7 @@ case "$BENCH_MODE" in
             MASQUE_USERNAME=test \
             MASQUE_PASSWORD=test-password \
             RUST_LOG=warn \
-            "$BIN_DIR/masque-e2e"
+            "${client_cmd[@]}"
 
             if [ "$transport" = http3 ]; then
                 MASQUE_MIGRATION_CHECK=1 \
@@ -414,7 +454,7 @@ case "$BENCH_MODE" in
                 MASQUE_USERNAME=test \
                 MASQUE_PASSWORD=test-password \
                 RUST_LOG=warn \
-                "$BIN_DIR/masque-e2e"
+                "${client_cmd[@]}"
             fi
         done
         ;;
@@ -432,7 +472,7 @@ case "$BENCH_MODE" in
             MASQUE_USERNAME=test \
             MASQUE_PASSWORD=test-password \
             RUST_LOG=warn \
-            "$BIN_DIR/masque-e2e"
+            "${client_cmd[@]}"
         done
         ;;
 esac
@@ -447,7 +487,7 @@ case "$BENCH_MODE" in
             MASQUE_USERNAME=test \
             MASQUE_PASSWORD=test-password \
             RUST_LOG=warn \
-            "$BIN_DIR/masque-e2e"
+            "${client_cmd[@]}"
         done
         ;;
 esac
@@ -460,12 +500,12 @@ if [ "$BENCH_MODE" = load ] || {
             MASQUE_UDP_CHECK=1 MASQUE_BENCH_TRANSPORT="$transport" \
             MASQUE_SERVER_ADDR="127.0.0.1:$SERVER_PORT" ECHO_SERVER_ADDR="127.0.0.1:$ECHO_PORT" \
             MASQUE_USERNAME=test MASQUE_PASSWORD=test-password RUST_LOG=warn \
-            "$BIN_DIR/masque-e2e"
+            "${client_cmd[@]}"
         fi
         MASQUE_LOAD=1 MASQUE_BENCH_TRANSPORT="$transport" \
         MASQUE_SERVER_ADDR="127.0.0.1:$SERVER_PORT" ECHO_SERVER_ADDR="127.0.0.1:$ECHO_PORT" \
         MASQUE_USERNAME=test MASQUE_PASSWORD=test-password RUST_LOG=warn \
-        "$BIN_DIR/masque-e2e"
+        "${client_cmd[@]}"
     done
 fi
 
@@ -477,7 +517,7 @@ if [ "$BENCH_MODE" = mixed ]; then
     MASQUE_USERNAME=test \
     MASQUE_PASSWORD=test-password \
     RUST_LOG=warn \
-    "$BIN_DIR/masque-e2e"
+    "${client_cmd[@]}"
 fi
 
 kill -0 "$SERVER_PID" 2>/dev/null || { echo "benchmark server exited during measurement" >&2; exit 1; }
