@@ -332,9 +332,11 @@ pub struct QuicSection {
     pub enable_udp_gso: bool,
     /// Use UDP generic receive offload for QUIC receives when Linux supports it.
     pub enable_udp_gro: bool,
-    /// Requested SO_RCVBUF/SO_SNDBUF bytes per QUIC shard socket; zero keeps
-    /// the OS default. These do not apply to per-tunnel target UDP sockets.
+    /// Requested SO_RCVBUF bytes per QUIC shard socket. Defaults to 8 MiB.
+    /// Zero keeps the OS default.
     pub udp_recv_buffer_size: usize,
+    /// Requested SO_SNDBUF bytes per QUIC shard socket. Defaults to 8 MiB.
+    /// Zero keeps the OS default.
     pub udp_send_buffer_size: usize,
     /// Congestion control algorithm: `cubic`, `reno`, or `bbr2`.
     pub cc_algorithm: String,
@@ -545,8 +547,8 @@ impl Default for QuicSection {
             // opt-in until an operator has verified the actual egress path.
             enable_udp_gso: false,
             enable_udp_gro: true,
-            udp_recv_buffer_size: 0,
-            udp_send_buffer_size: 0,
+            udp_recv_buffer_size: 8 * 1024 * 1024,
+            udp_send_buffer_size: 8 * 1024 * 1024,
             // BBR2 can improve cold-connection throughput on long, lossy
             // paths. Operators can explicitly select CUBIC for their workload.
             cc_algorithm: "bbr2".into(),
@@ -679,8 +681,8 @@ enabled = false
         assert!(cfg.quic.enable_dgram);
         assert!(!cfg.quic.enable_udp_gso);
         assert!(cfg.quic.enable_udp_gro);
-        assert_eq!(cfg.quic.udp_recv_buffer_size, 0);
-        assert_eq!(cfg.quic.udp_send_buffer_size, 0);
+        assert_eq!(cfg.quic.udp_recv_buffer_size, 8 * 1024 * 1024);
+        assert_eq!(cfg.quic.udp_send_buffer_size, 8 * 1024 * 1024);
         assert_eq!(cfg.quic.cc_algorithm, "bbr2");
         assert!(cfg.quic.initial_max_stream_data <= cfg.quic.max_stream_window);
         assert!(cfg.quic.initial_max_data <= cfg.quic.max_connection_window);
@@ -749,6 +751,30 @@ retry_token_ttl_secs = 15
         assert_eq!(cfg.quic.retry_mode, QuicRetryMode::Always);
         assert_eq!(cfg.quic.retry_connection_threshold, 128);
         assert_eq!(cfg.quic.retry_token_ttl_secs, 15);
+    }
+
+    #[test]
+    fn quic_socket_buffer_defaults_and_overrides_apply_per_direction() {
+        const DEFAULT_BYTES: usize = 8 * 1024 * 1024;
+        for (toml, recv, send) in [
+            ("", DEFAULT_BYTES, DEFAULT_BYTES),
+            ("[quic]", DEFAULT_BYTES, DEFAULT_BYTES),
+            ("[quic]\nudp_recv_buffer_size = 0", 0, DEFAULT_BYTES),
+            (
+                "[quic]\nudp_send_buffer_size = 4194304",
+                DEFAULT_BYTES,
+                4 * 1024 * 1024,
+            ),
+            (
+                "[quic]\nudp_recv_buffer_size = 2097152\nudp_send_buffer_size = 0",
+                2 * 1024 * 1024,
+                0,
+            ),
+        ] {
+            let cfg = parse_with_listener(toml);
+            assert_eq!(cfg.quic.udp_recv_buffer_size, recv, "{toml}");
+            assert_eq!(cfg.quic.udp_send_buffer_size, send, "{toml}");
+        }
     }
 
     #[test]

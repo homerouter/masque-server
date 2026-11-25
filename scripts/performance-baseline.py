@@ -607,10 +607,10 @@ def compare_paired(runs, aggregates, threshold, shortfall_tolerance):
 DEFAULT_UDP_BUFFER_BYTES = 4 * 1024 * 1024
 
 
-def resolve_udp_buffer_bytes(requested, server_blobs):
+def resolve_udp_buffer_bytes(requested, server_buffer_support):
     if requested is not None:
         return requested
-    return DEFAULT_UDP_BUFFER_BYTES if all(b"udp_recv_buffer_size" in blob for blob in server_blobs.values()) else 0
+    return DEFAULT_UDP_BUFFER_BYTES if all(server_buffer_support.values()) else 0
 
 
 def cpu_roles(masks, available):
@@ -646,8 +646,10 @@ def execute(case, label, server, bin_dir, directory, args):
         "LOAD_DURATION_SECS": args.duration, "LOAD_WINDOW": args.window,
         "LOAD_EXPIRY_MS": args.expiry_ms, "LOAD_WARM_AUTH": 1,
     }
-    udp_buffer_bytes = getattr(args, "udp_buffer_bytes", 0)
-    if udp_buffer_bytes:
+    udp_buffer_bytes = args.udp_buffer_bytes
+    # Inherited defaults may differ between builds. An explicit zero keeps
+    # the OS defaults on supported builds and is omitted on older builds.
+    if udp_buffer_bytes or args.server_buffer_support[label]:
         values["BENCH_UDP_RECV_BUFFER_SIZE"] = udp_buffer_bytes
         values["BENCH_UDP_SEND_BUFFER_SIZE"] = udp_buffer_bytes
     for role, cpus in args.cpu_roles.items():
@@ -790,7 +792,10 @@ def main():
             parser.error("an executable is missing; build the release workspace first")
     labels = ["reference", "candidate"] if has_reference else ["candidate"]
     server_blobs = {label: path.read_bytes() for label, path in servers.items()}
-    args.udp_buffer_bytes = resolve_udp_buffer_bytes(args.udp_buffer_bytes, server_blobs)
+    args.server_buffer_support = {
+        label: b"udp_recv_buffer_size" in blob for label, blob in server_blobs.items()
+    }
+    args.udp_buffer_bytes = resolve_udp_buffer_bytes(args.udp_buffer_bytes, args.server_buffer_support)
     report = {
         "schema_version": 2, "platform": {"os": sys.platform, "arch": platform.machine()},
         "server_sha256": {label: hashlib.sha256(blob).hexdigest() for label, blob in server_blobs.items()},

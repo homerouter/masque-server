@@ -772,8 +772,8 @@ initial_max_streams_bidi = 128
 enable_dgram = true
 enable_udp_gso = false
 enable_udp_gro = true
-udp_recv_buffer_size = 2097152
-udp_send_buffer_size = 2097152
+udp_recv_buffer_size = 8388608
+udp_send_buffer_size = 8388608
 cc_algorithm = "bbr2"
 initial_congestion_window_packets = 32
 initial_max_data = 16777216
@@ -822,18 +822,15 @@ Important relationships:
   configuration limit is the greater of 16 MiB and the corresponding
   `net.core.rmem_max` or `net.core.wmem_max`, bounded by the kernel's
   signed socket buffer accounting range. Validation uses 16 MiB if the
-  parameter is unavailable or the platform is not Linux. Zero keeps the OS
-  default, including for existing configurations that omit these fields.
-  The example above and the fresh-install template explicitly request 2 MiB
-  per direction. This is the tested starting point, not a universal optimum.
-  They require a restart and do not change HTTP/2 or per-tunnel target sockets.
-  For a measured socket-buffer bottleneck, start by testing `2097152` (2 MiB)
-  for each. Requests can be capped or rejected by the OS; startup warnings
-  report that condition while the server retains the available buffer.
+  parameter is unavailable or the platform is not Linux. Each omitted field
+  requests 8 MiB, including on upgrade. Existing explicit values are preserved.
+  Set a field to zero to keep that direction's OS default. Changes apply to
+  the server's QUIC shard sockets on restart. If the OS caps or rejects a
+  request, startup logs warn and the server uses the available buffer.
   Startup `udp_recv_buffer_bytes` / `udp_send_buffer_bytes` and the per-shard
   `masque_quic_udp_socket_buffer_bytes` gauge report the actual kernel values,
   not the request. Linux reports twice the accepted request for bookkeeping;
-  a successful 2 MiB request normally reads back as 4 MiB. Gauge samples are
+  a successful 8 MiB request normally reads back as 16 MiB. Gauge samples are
   omitted if readback fails. Limits apply per socket, so budget across all
   HTTP/3 listeners and shards. Increasing buffers cannot repair an egress
   path that drops GSO aggregates; compare GSO on/off with identical buffers.

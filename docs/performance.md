@@ -66,11 +66,10 @@ See the [GSO and socket-buffer verification report](performance-gso-buffers.md)
 for local and external-path measurements, including their limits.
 
 QUIC socket buffers can be tuned independently with
-`quic.udp_recv_buffer_size` and `quic.udp_send_buffer_size`. They default to
-zero when omitted, preserving OS defaults; the fresh-install template requests
-2 MiB each. Both settings apply per shard on restart. Start a controlled
-buffer-size experiment at 2 MiB each; verify the actual values in startup logs
-or `masque_quic_udp_socket_buffer_bytes`. A larger `net.core.rmem_max` or
+`quic.udp_recv_buffer_size` and `quic.udp_send_buffer_size`. Both default to
+8 MiB per shard and apply on restart. Set either direction to zero to keep
+its OS default. Verify the actual values in startup logs or
+`masque_quic_udp_socket_buffer_bytes`. A larger `net.core.rmem_max` or
 `net.core.wmem_max` only raises the Linux request ceiling; it does not enlarge
 existing sockets or make an application request more buffer. Linux normally
 reports twice the accepted `SO_RCVBUF` / `SO_SNDBUF` request. Keep host defaults
@@ -84,8 +83,9 @@ Buffering may absorb bursts, but does not prove an external path can carry
 GSO traffic or guarantee higher throughput.
 
 The local harness accepts `MASQUE_BENCH_UDP_RECV_BUFFER_SIZE` and
-`MASQUE_BENCH_UDP_SEND_BUFFER_SIZE` in bytes. Unset variables omit the new
-fields so the same harness still works with older server binaries. For example:
+`MASQUE_BENCH_UDP_SEND_BUFFER_SIZE` in bytes. Unset variables use the server
+binary's defaults. Use explicit values when comparing versions that support
+these settings.
 
 ```sh
 MASQUE_BENCH_MODE=udp MASQUE_BENCH_TRANSPORT=http3 \
@@ -790,11 +790,12 @@ required control makes the associated comparison inconclusive.
 By default
 `scripts/performance-baseline.py` also enables symmetric 4 MiB QUIC socket
 buffers when every selected `masque-server` binary supports
-`udp_recv_buffer_size` (override with `--udp-buffer-bytes`, or `0` to keep OS
-defaults). Multi-connection HTTP/3 load stratifies the first initial-DCID byte
-across workers (`MASQUE_LOAD_RANDOM_DCID=1` restores unstratified random
-placement) so small connection counts place equal load on each `SO_REUSEPORT`
-shard.
+`udp_recv_buffer_size`. If a build predates the setting, the automatic mode
+uses OS defaults for every build. Override with `--udp-buffer-bytes`, or pass
+`0` to use OS defaults explicitly. Multi-connection HTTP/3 load stratifies the
+first initial-DCID byte across workers (`MASQUE_LOAD_RANDOM_DCID=1` restores
+unstratified random placement) so small connection counts place equal load on
+each `SO_REUSEPORT` shard.
 
 Network benchmark runs select temporary loopback ports by default. For a
 controlled environment, `MASQUE_BENCH_SERVER_PORT`, `MASQUE_BENCH_ECHO_PORT`,

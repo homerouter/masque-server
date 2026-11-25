@@ -341,20 +341,42 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual({c["mode"] for c in workloads}, {"udp", "tcp", "load"})
 
     def test_auto_udp_buffer_tuning_requires_support_from_all_server_binaries(self):
-        modern = b"...udp_recv_buffer_size..."
-        legacy = b"...legacy..."
         self.assertEqual(
-            baseline.resolve_udp_buffer_bytes(None, {"reference": modern, "candidate": modern}),
+            baseline.resolve_udp_buffer_bytes(None, {"reference": True, "candidate": True}),
             4 * 1024 * 1024,
         )
         self.assertEqual(
-            baseline.resolve_udp_buffer_bytes(None, {"reference": legacy, "candidate": modern}),
+            baseline.resolve_udp_buffer_bytes(None, {"reference": False, "candidate": True}),
             0,
         )
         self.assertEqual(
-            baseline.resolve_udp_buffer_bytes(2097152, {"reference": legacy, "candidate": modern}),
+            baseline.resolve_udp_buffer_bytes(2097152, {"reference": False, "candidate": True}),
             2097152,
         )
+
+    def test_os_socket_buffers_are_explicit_on_builds_that_support_buffer_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            reference = directory / "reference"
+            candidate = directory / "masque-server"
+            for binary in (reference, candidate, directory / "masque-e2e"):
+                binary.touch(mode=0o700)
+            candidate.write_bytes(b"udp_recv_buffer_size")
+            for name, flags, expected_reference in (("legacy", [], None), ("explicit", ["--udp-buffer-bytes", "0"], "0")):
+                if name == "explicit":
+                    reference.write_bytes(b"udp_recv_buffer_size")
+                command = ["benchmark", "--bin-dir", str(directory), "--reference-server", str(reference),
+                           "--output", str(directory / name), "--rounds", "1", "--case", "tcp-h2", *flags]
+                with self.subTest(name=name), patch.object(sys, "argv", command), \
+                        patch.object(baseline, "run_network_bench", return_value=[]) as bench, \
+                        patch.object(baseline, "validate_records"), patch("builtins.print"):
+                    self.assertEqual(baseline.main(), 0)
+                issued = {Path(call.args[0]["MASQUE_BENCH_SERVER_BIN"]).name: call.args[0]
+                          for call in bench.call_args_list}
+                for direction in ("RECV", "SEND"):
+                    variable = f"MASQUE_BENCH_UDP_{direction}_BUFFER_SIZE"
+                    self.assertEqual(issued[reference.name].get(variable), expected_reference)
+                    self.assertEqual(issued[candidate.name].get(variable), "0")
 
 
 def resource_runs(mode="udp", candidate_cpu=2, candidate_work=1000, rounds=3):

@@ -120,14 +120,13 @@ enable_dgram = true
 # enabling this: some virtual NICs advertise support and then drop them.
 enable_udp_gso = false
 enable_udp_gro = true
-# Request 2 MiB per direction per QUIC shard for burst tolerance. Linux permits
+# Request 8 MiB per direction per QUIC shard for burst tolerance. Linux permits
 # configuration up to the greater of 16 MiB and its per-direction sysctl
 # limit. The kernel still caps the actual request at that sysctl limit and
 # reports doubled accounting sizes at startup. Buffer changes apply on restart.
-# Set 0 to preserve OS defaults; old configurations omitting these fields also
-# keep OS defaults. This changes only the server's QUIC sockets, not sysctls.
-udp_recv_buffer_size = 2097152
-udp_send_buffer_size = 2097152
+# Omitted fields also request 8 MiB. Set 0 to preserve OS defaults.
+udp_recv_buffer_size = 8388608
+udp_send_buffer_size = 8388608
 
 # Congestion control: "cubic", "reno", or "bbr2". Paced packets are grouped
 # under bounded deadlines; compare throughput, latency, and loss on your path.

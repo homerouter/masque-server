@@ -338,7 +338,7 @@ if [[ -n "${MASQUE_BENCH_SERVER_CPUS:-}${MASQUE_BENCH_CLIENT_CPUS:-}${MASQUE_BEN
 fi
 printf 'BENCH_CONFIG transport=%s cc=%s shards=%s quic_gso=%s quic_gro=%s target_gso=%s load_warm_auth=%s udp_recv_buffer_size=%s udp_send_buffer_size=%s\n' \
     "$BENCH_TRANSPORT" "$BENCH_CC" "$BENCH_SHARDS" "$QUIC_GSO_TOML" "$QUIC_GRO_TOML" "$TARGET_GSO_TOML" "${MASQUE_LOAD_WARM_AUTH:-1}" \
-    "${MASQUE_BENCH_UDP_RECV_BUFFER_SIZE:-os_default}" "${MASQUE_BENCH_UDP_SEND_BUFFER_SIZE:-os_default}"
+    "${MASQUE_BENCH_UDP_RECV_BUFFER_SIZE:-server_default}" "${MASQUE_BENCH_UDP_SEND_BUFFER_SIZE:-server_default}"
 
 case "$BENCH_MODE" in
     all|tcp|mixed)

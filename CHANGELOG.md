@@ -7,6 +7,11 @@ pre-1.0.
 
 ## Unreleased
 
+### Changed
+
+- Default each QUIC shard's UDP receive and send buffer requests to 8 MiB.
+  Existing explicit values still apply, including zero for OS defaults.
+
 ## 0.15.0 - 2026-11-20
 
 ### Added

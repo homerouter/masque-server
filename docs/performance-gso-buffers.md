@@ -2,7 +2,8 @@
 
 This experiment separates application/socket limits from external-path GSO
 support. It adds explicit, bounded per-shard `SO_RCVBUF` / `SO_SNDBUF` requests
-and actual-size reporting; old configurations retain their OS defaults.
+and actual-size reporting. The version used for this experiment retained the
+OS defaults when a configuration omitted the buffer settings.
 
 ## External path
 
