@@ -19,7 +19,7 @@ path = "src/main.rs"
 masque-wire = { path = "../../crates/masque-wire" }
 quiche = { version = "0.30.0", features = ["custom-client-dcid"] }
 anyhow = "1"
-base64 = "0.22.1"
+base64 = "0.23.1"
 boring = "4.3"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
